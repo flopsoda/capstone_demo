@@ -158,7 +158,7 @@ def embed_new(store: NewsStore, embedder: Embedder, *, since: datetime | None, b
     return {"embedded": done, "embed_waiting": len(rows) - done, **({"embed_error": error} if error else {})}
 
 
-BATCH_EMBED = 32
+BATCH_EMBED = 8  # the model serves one request at a time: a request's query waits for at most one batch
 
 
 def ingest(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, *, terms: list[str] | list[Group] | None = None,

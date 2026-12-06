@@ -27,7 +27,7 @@ DEFAULT_URL = "http://localhost:11434"
 EMBED_CHARS = 500
 LEAD_CHARS = 200  # under a usage notice
 BATCH = 32
-QUERY_TIMEOUT = 5.0
+QUERY_TIMEOUT = 8.0  # on a 4-vCPU server a query can wait behind one collection batch (pipeline.BATCH_EMBED)
 BATCH_TIMEOUT = 60.0
 RETRY_AFTER = 60.0
 
