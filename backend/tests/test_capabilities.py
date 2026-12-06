@@ -25,10 +25,8 @@ def test_registry_lists_capabilities_with_permissions():
         "run_meeting_schedule": ("tool", {"meeting"}),
         "manage_mail_outbox": ("tool", {"meeting"}),
         "run_task_requests": ("tool", {"meeting"}),
-        "external_risk_analysis": ("skill", {"news"}),
         "news_briefing": ("skill", {"news"}),
         "run_news_briefing": ("tool", {"news"}),
-        "run_company_risk_news_analysis": ("tool", {"news"}),
         "mna_feasibility_review": ("skill", {"advisory"}),
         "run_mna_review": ("tool", {"advisory"}),
         "enterprise_knowledge": ("skill", {"advisory"}),
@@ -67,10 +65,10 @@ def test_tool_definition_is_the_source_of_truth():
         "run_task_requests"))
     assert not {"principal", "viewer", "clearance", "caller"} & set(get_capability("manage_mail_outbox").impl.args)
 
-    cap = get_capability("run_company_risk_news_analysis")
+    cap = get_capability("run_news_briefing")
     assert isinstance(cap.impl, BaseTool)
-    assert cap.description == cap.impl.description and "리스크" in cap.description
-    assert set(cap.impl.args) == {"query", "company", "topics"}
+    assert cap.description == cap.impl.description and "company_risk" in cap.description
+    assert set(cap.impl.args) == {"query", "purpose", "days", "company", "topics"}
 
     cap = get_capability("run_mna_review")
     assert isinstance(cap.impl, BaseTool)
@@ -81,7 +79,8 @@ def test_tool_definition_is_the_source_of_truth():
 
 
 def test_news_tool_reads_this_systems_news_store(news_db):
-    assert get_capability("run_company_risk_news_analysis").impl.invoke({"query": "외부 리스크", "company": "뉴로엣지"})["matched"] == 3
+    out = get_capability("run_news_briefing").impl.invoke({"query": "외부 리스크", "company": "뉴로엣지", "purpose": "risk"})
+    assert out["company_risk"]["matched"] == 3
 
 
 def test_meeting_tool_reads_this_systems_store(meeting_db):
@@ -102,7 +101,7 @@ def test_each_agent_gets_only_its_subset():
         "manage_mail_outbox", "run_task_requests",
     ]
     assert [c.name for c in capabilities_for("news")] == [
-        "external_risk_analysis", "news_briefing", "run_news_briefing", "run_company_risk_news_analysis",
+        "news_briefing", "run_news_briefing",
     ]
     assert [c.name for c in capabilities_for("advisory")] == [
         "mna_feasibility_review", "run_mna_review", "enterprise_knowledge", "query_enterprise_kg",

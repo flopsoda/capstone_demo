@@ -13,6 +13,12 @@
 `purpose` selects optional analysis steps on top of the general ones. "general" is the default;
 "risk" adds a risk category, level and check points per topic.
 
+`company` makes it a briefing about one company: only the articles that name it (an entity of the store:
+the articles tagged with it, news/entities.py) are gathered — meaning then only orders them — and every
+analysis is toward the company. With purpose="risk" the company's risk view (company_risk_news_analysis:
+risks by category and level, their reports over time, check points, good news) comes with it as
+`company_risk`, over the same articles and analyses.
+
 The workflow covers external news only: linking a story to the company's own records is the
 Super Agent's job (it has both answers), not this workflow's.
 
@@ -26,7 +32,9 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from .company_risk_news_analysis import company_risk as company_risk_view
 from .news import analysis, cluster
+from .news.expand import Ask
 from .news.embed import Embedder
 from .news.feeds import KST, Feed
 from .news.fetch import Fetcher
@@ -151,10 +159,11 @@ def article_analyses(topics: list[dict[str, Any]], target: str, llm: LLM | None,
 
 
 def brief(articles: list[Article], assignment: dict[str, str], query: str, *, purpose: str, today: date, since: date,
-          limit: int, llm: LLM | None, log: Log, store: NewsStore | None = None) -> dict[str, Any]:
+          limit: int, llm: LLM | None, log: Log, store: NewsStore | None = None, about: str | None = None) -> dict[str, Any]:
+    """`about`: the subject every analysis is toward (a company), when it is not the query itself."""
     purpose = purpose if purpose in PURPOSES else "general"
     by_id = {a.id: a for a in articles}
-    target = target_of(query)
+    target = target_of(about or query)
     groups = cluster.groups([a.item() for a in articles], assignment)
     # Recency counts from the newest article found: the latest story scores as new.
     as_of = min(today, max((date.fromisoformat(a.date) for a in articles), default=today))
@@ -233,20 +242,34 @@ def _no_log(stage: str, detail: dict) -> None:
 
 def run_news_briefing(query: str, *, store: NewsStore, feeds: list[Feed], fetcher: Fetcher, purpose: str = "general",
                       days: int = 7, limit: int = 8, llm: LLM | None = None, now: datetime | None = None,
-                      budget: Budget = REQUEST_BUDGET, log: Log | None = None, embedder: Embedder | None = None) -> dict[str, Any]:
-    """One briefing: gather (collect what is due, reuse the store, persisted events) → analyze → respond."""
+                      budget: Budget = REQUEST_BUDGET, log: Log | None = None, embedder: Embedder | None = None,
+                      company: str | None = None, risk_topics: list[str] | None = None, ask: Ask | None = None) -> dict[str, Any]:
+    """One briefing: gather (collect what is due, reuse the store, persisted events) → analyze → respond.
+    `company` / `risk_topics`: see the module docstring. `ask`: the chat model for the query's other words (expand.py)."""
     log = log or _no_log
     query = (query or "").strip()
-    now = now or datetime.now(KST)
-    if not query:
+    company = (company or "").strip() or None
+    if not query and not company:
         return {"query": "", "error": "검색할 주제가 없습니다.", "topics": []}
-    found = gather(store, feeds, fetcher, query, embedder=embedder, days=days, budget=budget, now=now, log=log)
+    query = query or company
+    store.migrate()  # schema and seed ready before the request's clock starts: registered articles are not "new now"
+    now = now or datetime.now(KST)
+    if company:
+        found = gather(store, feeds, fetcher, company, meaning=query, widen=False, embedder=embedder, days=days, budget=budget,
+                       now=now, log=log, ask=ask)
+    else:
+        found = gather(store, feeds, fetcher, query, embedder=embedder, days=days, budget=budget, now=now, log=log, ask=ask)
     articles = [article_from_row(r) for r in found["articles"]]
     assignment = {a.id: a.event_id for a in articles}
     result = brief(articles, assignment, query, purpose=purpose, today=now.date(), since=(now - timedelta(days=days)).date(),
-                   limit=limit, llm=llm, log=log, store=store)
+                   limit=limit, llm=llm, log=log, store=store, about=company)
+    out = {**result, "duplicates_removed": found["duplicates"], "freshness": found["freshness"], "coverage": found["coverage"]}
+    if company:
+        out["company"] = company
+        if result["purpose"] == "risk":
+            out["company_risk"] = company_risk_view(found["articles"], query, company, risk_topics, llm, store)
     log("respond", {"topics": len(result["topics"])})
-    return {**result, "duplicates_removed": found["duplicates"], "freshness": found["freshness"], "coverage": found["coverage"]}
+    return out
 
 
 def topic_line(t: dict[str, Any]) -> str:

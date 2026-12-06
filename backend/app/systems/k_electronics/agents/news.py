@@ -1,6 +1,6 @@
 """News Agent — a LangGraph agent whose state is its own message history.
 
-    request → model → (tool call?) → run_news_briefing | run_company_risk_news_analysis → model → answer
+    request → model → (tool call?) → run_news_briefing → model → answer
 
 The graph and run loop are the shared specialist core in app/runtime/agent_core.py; this
 module only says who the agent is (../souls/news.md). Which Skills and Tools it has is decided

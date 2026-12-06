@@ -59,8 +59,8 @@ def _article(a: dict[str, Any], src: str, **extra: Any) -> Item:
             "outlet": a.get("name") or a.get("outlet"), "url": a.get("url"), "source": src, **extra}
 
 
-def risk_news(result: dict[str, Any]) -> Iterator[Item]:
-    src = "run_company_risk_news_analysis"
+def risk_news(result: dict[str, Any], src: str = "run_news_briefing") -> Iterator[Item]:
+    """A company's risk view (run_news_briefing's company_risk)."""
     for r in result.get("risks") or []:
         yield _article({**(r.get("source") or {}), "headline": r.get("headline")}, src, text=r.get("summary"),
                        risk=f"{r.get('label')} {r.get('level')}", facts=r.get("key_facts"))
@@ -76,6 +76,8 @@ def news_briefing(result: dict[str, Any]) -> Iterator[Item]:
     for t in result.get("topics") or []:
         for a in t.get("articles") or []:
             yield _article(a, src, text=a.get("summary"))
+    if isinstance(result.get("company_risk"), dict):
+        yield from risk_news(result["company_risk"], src)
 
 
 def enterprise_kg(result: dict[str, Any]) -> Iterator[Item]:

@@ -28,7 +28,7 @@ DATA_DIR = Path(__file__).resolve().parent / "data"
 MEETING_STORE = MeetingStore("grp", seed=DATA_DIR / "meetings.json")
 # This system's news (articles, events, analyses): its own schema in the news database, seeded from
 # data/news.json; the publisher feeds add to it on every request and scheduled collection.
-NEWS_STORE = NewsStore("grp_news", seed=DATA_DIR / "news.json")
+NEWS_STORE = NewsStore("grp_news", seed=DATA_DIR / "news.json", companies=DATA_DIR / "companies.json")
 # This system's Enterprise KG: built from its meeting records and its news (never another system's), in its own schema;
 # the companies of data/companies.json are its seed entities.
 KG_STORE = KGStore(MEETING_STORE, NEWS_STORE, aliases=DATA_DIR / "companies.json")

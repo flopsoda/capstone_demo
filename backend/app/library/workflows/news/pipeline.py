@@ -4,15 +4,17 @@ collection (collect.py), and gather() for a request on top of it:
     feeds     poll the publisher feeds not polled within FEED_TTL_MINUTES (simple TTL freshness)
       → discover : every feed item is stored once (normalized URL → stable id), feed data only
       → fetch    : pages of the articles that matter now (a request: the ones whose feed title or
-                   description names every query term; scheduled: any), robots.txt respected,
+                   description matches the query's word groups; scheduled: any), robots.txt respected,
                    inside a time / count budget — what does not fit stays pending for later
       → extract  : article text (trafilatura + clean-up), content level, page metadata
       → store    : the better content replaces the feed data; a failure records why
       → embed    : vectors for articles that have none yet, or whose text got better (embed.py),
                    newest first, inside the budget — the rest wait for the next run
 
-    gather   ingest for the query, then search everything stored (earlier requests and scheduled
-             runs included) by keywords and by meaning, fused (reciprocal rank fusion) →
+    gather   the query's word groups (expand.py: entities, risk vocabulary, the model's other words) →
+             ingest for them → tag the query's entities in what is new (entities.py) → search everything
+             stored (earlier requests and scheduled runs included) by keywords (most of the groups, best
+             matches first) and by meaning, fused (reciprocal rank fusion) →
              duplicates out → mentions of the query terms → events (persisted, an article keeps
              its event) → the articles and their events for a view to analyze. Without the
              embedding model the search is keywords only, and says so.
@@ -30,12 +32,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from . import cluster
+from . import cluster, entities, expand
 from .extract import SNIPPET_CHARS, extract
 from .embed import Embedder, EmbedUnavailable, article_text
 from .feeds import KST, Feed, parse_feed
 from .fetch import Fetcher, FetchError
 from .store import NewsStore, article_id, squeeze
+from .text import Group, required
 from .text import terms as query_terms
 
 FEED_TTL_MINUTES = 15.0
@@ -158,13 +161,13 @@ def embed_new(store: NewsStore, embedder: Embedder, *, since: datetime | None, b
 BATCH_EMBED = 32
 
 
-def ingest(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, *, terms: list[str] | None = None, days: int = 7,
-           budget: Budget = REQUEST_BUDGET, trigger: str = "request", query: str | None = None,
-           now: datetime | None = None, log: Log | None = None, embedder: Embedder | None = None,
+def ingest(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, *, terms: list[str] | list[Group] | None = None,
+           min_match: int | None = None, days: int = 7, budget: Budget = REQUEST_BUDGET, trigger: str = "request",
+           query: str | None = None, now: datetime | None = None, log: Log | None = None, embedder: Embedder | None = None,
            query_vector: list[float] | None = None) -> dict[str, Any]:
     """Polls due feeds, fetches the pages that matter and embeds what is new (see the module docstring).
-    A request's pages: those whose feed text names every term, then (with `query_vector`) the closest in
-    meaning among the ones embedded from their feed text. Returns run stats."""
+    A request's pages: those whose feed text matches `min_match` of the terms (words or groups; default all),
+    then (with `query_vector`) the closest in meaning among the ones embedded from their feed text. Returns run stats."""
     log = log or (lambda stage, detail: None)
     now = now or datetime.now(KST)
     started = time.monotonic()
@@ -173,7 +176,7 @@ def ingest(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, *, terms: list
     stats = poll_feeds(store, feeds, fetcher, now=now, deadline=started + budget.seconds * 0.6, workers=budget.workers)
     log("collect", {k: stats[k] for k in ("feeds_polled", "feeds_fresh", "discovered")})
     since = now - timedelta(days=days)
-    candidates = store.pending(terms=terms, since=since, limit=budget.bodies)
+    candidates = store.pending(terms=terms, since=since, limit=budget.bodies, min_match=min_match)
     if query_vector is not None and embedder is not None and len(candidates) < budget.bodies:
         seen = {c["id"] for c in candidates}
         similar = store.pending_similar(query_vector, embedder.model, since=since, limit=budget.bodies, floor=embedder.cutoff[0])
@@ -220,24 +223,30 @@ def fuse(keyword: list[dict[str, Any]], semantic: list[dict[str, Any]], *, widen
 
 def gather(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, query: str, *, meaning: str | None = None,
            widen: bool = True, embedder: Embedder | None = None, days: int = 7, budget: Budget = REQUEST_BUDGET,
-           now: datetime | None = None, log: Log | None = None) -> dict[str, Any]:
+           now: datetime | None = None, log: Log | None = None, ask: expand.Ask | None = None) -> dict[str, Any]:
     """One request's news: collect what is due, then search everything stored by `query`'s words and by
     the meaning of `meaning` (default: the query). `widen=False` keeps only articles that name the
-    query (a company's risks): meaning then only orders them. Returns {"articles": rows (best first,
-    duplicates out, each with event_id), "duplicates", "freshness", "coverage"}."""
+    query (a company's risks): meaning then only orders them. `ask`: the chat model for the query's other words
+    (expand.py; without it entities and the risk vocabulary still widen the words). Returns {"articles": rows
+    (best first, duplicates out, each with event_id), "duplicates", "freshness", "coverage"}."""
     store.migrate()  # schema and seed ready before the request's clock starts: registered articles are not "new now"
     now = now or datetime.now(KST)
     terms = query_terms(query)
+    groups = expand.query_groups(store, query, ask, now=now)
+    need = required(len(groups))
     vector, search_error = None, None
     if embedder is not None:
         try:
             vector = embedder.embed_query(meaning or query)
         except EmbedUnavailable as e:
             search_error = str(e)
-    stats = ingest(store, feeds, fetcher, terms=terms, days=days, budget=budget, query=query, now=now, log=log,
-                   embedder=embedder if vector is not None else None, query_vector=vector if widen else None)
+    stats = ingest(store, feeds, fetcher, terms=groups, min_match=need, days=days, budget=budget, query=query, now=now,
+                   log=log, embedder=embedder if vector is not None else None, query_vector=vector if widen else None)
     window = {"since": now - timedelta(days=days), "until": now + timedelta(hours=1)}
-    keyword = store.search(terms, **window)
+    named = [g.entity for g in groups if g.entity]
+    if named:  # what this request collected is tagged before the entities are searched
+        entities.tag(store, ids=named, window_days=lookback_days(), now=now)
+    keyword = store.search(groups, min_match=need, **window)
     semantic: list[dict[str, Any]] = []
     if vector is not None:
         floor, margin = embedder.cutoff
@@ -274,6 +283,8 @@ def gather(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, query: str, *,
     unfinished = stats["feeds_unfinished"] + stats["pages_unfinished"]
     status = "low" if len(rows) < LOW_COVERAGE else "partial" if unfinished else "ok"
     search = {"mode": "hybrid" if vector is not None else "keyword", "keyword_matches": len(keyword),
+              "groups": [{"term": g.term, **({"entity": g.entity} if g.entity else {"words": list(g.words)})} for g in groups],
+              "groups_required": need,
               "semantic_matches": len(semantic), "semantic_only": sum(1 for r in rows if r["id"] not in keyword_ids)}
     if embedder is not None:
         search["model"] = embedder.model

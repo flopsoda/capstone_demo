@@ -15,7 +15,7 @@ NeuroEdge M&A 데모의 Step 1~8이 전부 실제 Agent 실행입니다 (Step은
 Step 1  REAL   회장 요청 접수                         Group UI → Group backend (:8001)
 Step 2  REAL   A2A 요청 (Group Super → K Super)       Group Super의 Tool이 K backend(:8000) /api/a2a/run 호출, 요청문은 LLM이 작성
 Step 3  REAL   K Super → Meeting Agent → run_meeting_context_retrieval
-Step 4  REAL   K Super → News Agent → run_company_risk_news_analysis     (같은 K Super 실행 안에서 순차 위임)
+Step 4  REAL   K Super → News Agent → run_news_briefing(company, purpose="risk")   (같은 K Super 실행 안에서 순차 위임)
 Step 5  REAL   K Super → Advisory Agent → (KG · 미팅 · 뉴스 직접 조회) → run_mna_review → record_advisory_opinion (판단 · 보고서 참조)
 Step 6  REAL   K Super 종합                                              (Tool 호출 없이 최종 검토 결과 → agent_end)
 Step 7  REAL   A2A 응답                                                  K의 최종 응답 텍스트만 Group Super에게 전달
@@ -99,7 +99,7 @@ robots.txt를 지키고 차단 · 로그인 · 봇 확인 페이지는 우회하
 
 ```bash
 .venv/bin/python -m app.library.workflows.news.collect --schema kelec_news               # K전자 저장소에 한 번
-.venv/bin/python -m app.library.workflows.news.collect --schema grp_news --watch 30      # 그룹 저장소에 30분마다
+.venv/bin/python -m app.library.workflows.news.collect --schema grp_news --schema kelec_news --watch 30   # 두 저장소에 30분마다
 .venv/bin/python -m app.library.workflows.news.collect --schema kelec_news --embed-only   # 수집 없이 임베딩이 없는 기사만 (처음 한 번 권장)
 ```
 Enterprise KG (경영자문 Agent의 `query_enterprise_kg`): system마다 회의 저장소 · 뉴스 저장소로 기업 · 인물 · 회의 · 결정 · 전제 · 할 일 · 뉴스 사건과
@@ -230,8 +230,8 @@ backend/
       souls.py                       load_soul(): systems/<system>/agents/<이름>.py의 SOUL 파일 systems/<system>/souls/<이름>.md(정체성 · 역할 · 출력 규칙)를 읽음. 없거나 비거나 UTF-8이 아니면 시작할 때 실패 (BOM · CRLF 허용)
       a2a.py                         A2A client 메커니즘: 상대 system의 A2A 표면에 요청(+ principal · 토큰)을 보내고 최종 응답을 받음 (lifecycle은 observe 콜백으로)
     library/                         공용 Capability 라이브러리 (system을 import하지 않음)
-      skills/                        specialist_delegation, meeting_context_analysis, meeting_minutes_writing, meeting_follow_up, inbound_task_requests, external_risk_analysis, mna_feasibility_review, enterprise_knowledge (Skill 본문)
-      tools/                         run_company_risk_news_analysis, run_mna_review — make_<tool>(path) factory; query_enterprise_kg — make_query_enterprise_kg(KG_STORE);
+      skills/                        specialist_delegation, meeting_context_analysis, meeting_minutes_writing, meeting_follow_up, inbound_task_requests, news_briefing, mna_feasibility_review, enterprise_knowledge (Skill 본문)
+      tools/                         run_news_briefing — make_run_news_briefing(store); run_mna_review — make_<tool>(path) factory; query_enterprise_kg — make_query_enterprise_kg(KG_STORE);
                                      run_meeting_context_retrieval, save_meeting_minutes, run_action_item_tracking, update_action_item, run_meeting_schedule,
                                      manage_mail_outbox, run_task_requests — make_<tool>(store) factory;
                                      correct_transcript — make_transcript_correction(store, glossary, agent): 회의 Agent 앞의 녹음 변환본 교정 + 다시 교정하는 Tool;
@@ -257,13 +257,14 @@ backend/
         task_requests.py             다른 system의 A2A 업무 요청: submit(A2A) → accept | reject(확정 권한자) → Action Item
         action_items.py              Action Item 진행 조회(지연 순, 상태별 건수) · 갱신(이력 기록)
         meeting_schedule.py          회의 일정 조회 · 예약 전 점검(draft: 빠진 것 · 애매한 이름 · 겹침, 지난 회의로 채우기) · 예약(이전 회의의 보류 안건 · 미결 쟁점 이월) · 변경 · 취소 (참석자 안내 메일 생성)
-        company_risk_news_analysis.py 리스크 view: 저장소에서 찾은 기업 기사의 리스크(category 필터)를 영속 사건 단위 사안으로 묶음
+        company_risk_news_analysis.py 기업 리스크 view(run_news_briefing의 company_risk): 기업 기사의 리스크(category 필터)를 영속 사건 단위 사안으로 묶음
         news_briefing.py             브리핑 view: gather → 사건별 중요도 · 기사별/사건별 분석 → 결과
         news/                        뉴스 파이프라인(Tool · 주기 수집 공용): feeds.py(언론사 RSS/Atom/뉴스 sitemap, feeds.json)
                                      · fetch.py(robots.txt · 시간 제한 · 차단 감지) · extract.py(trafilatura 본문 + 정제 + content_level)
                                      · store.py(NewsStore: system별 schema, sql/NNN_*.sql 버전 관리, KG용 조회) · pipeline.py(ingest · gather)
                                      · cluster.py(중복 · 전재 · 영속 사건 배정) · analysis.py(기사별 보도 관점 · 리스크, 사건 영향 · 근거 · 시사점, 매체별 논조)
-                                     · labels.py(리스크 분류 · 확인 사항 · 규칙) · text.py · collect.py(주기 수집 CLI)
+                                     · labels.py(리스크 분류 · 확인 사항 · 규칙) · text.py(질의어 · 낱말 묶음) · collect.py(주기 수집 CLI, 여러 schema)
+                                     · entities.py(기업 엔티티 · 이름 규칙 태깅) · expand.py(질의의 다른 표기: 엔티티 · 리스크 낱말 · 모델) · sql/004
                                      · seed.py(system의 data/news.json → 기사 · 사건 · 분석 · 언급 초기 등록, 고정 키 upsert)
                                      · embed.py(로컬 Ollama 임베딩, 실패 시 키워드 검색으로 fallback) · sql/003(pgvector 임베딩 테이블)
         memory/                      Super Agent 대화 기억: memory.py(SuperAgentMemory: 요청 분리 · 청크 · 의미+낱말 검색 · 주입 문단) · store.py(mem_* 테이블, pgvector · pg_trgm)
@@ -295,7 +296,7 @@ backend/
         agents/
           k_super.py                 K전자 슈퍼에이전트: AGENT_ID · IDENTITY + Registry 위임 Tool (Super core)
           meeting.py                 미팅 에이전트: AGENT_ID · IDENTITY + Registry Skill 4개 / Tool 7개(회의 조회 · 회의록 저장 · 진행 조회 · 진행 갱신 · 일정 · 메일 발송함 · 업무 요청)
-          news.py                    뉴스 에이전트: AGENT_ID · IDENTITY + Registry Skill/Tool(run_company_risk_news_analysis)
+          news.py                    뉴스 에이전트: AGENT_ID · IDENTITY + Registry Skill/Tool(run_news_briefing)
           advisory.py                경영자문 에이전트: AGENT_ID · IDENTITY + Registry Skill/Tool(KG · run_mna_review · 판단 기록 · 이전 판단 조회 · 미팅/뉴스 조회 위임)
         tools/
           delegate_to_*.py           K Super → 미팅 / 뉴스 / 경영자문 위임 Tool (라이브러리 factory + K 설명; delegation_start/end 발행, 최종 응답만 반환, 사용자가 쓸 수 없는 Agent면 delegation_skipped)
@@ -304,7 +305,7 @@ backend/
         data/news.json               뉴스 저장소 초기 데이터 (가상 기사 8건: 매체 도메인, 기사별 사건 키, 리스크 · 핵심 사실 분석 포함)
         data/companies.json          인수 대상 기업 합성 데이터룸 (NeuroEdge 사업계획 · DCF 가정 · 재무상태 · 고객 · 계약 · 특허 · 인력 · 통합비용, 기준일 2026-11-10)
   tests/                             test_workflow.py · test_meeting_records.py · test_meeting_delivery.py (회의 저장소 필요: conftest.py의 meeting_db) · test_news_workflow.py
-                                     · test_news_briefing.py · test_news_pipeline.py · test_news_live.py (뉴스 저장소: conftest.py의 news_db, 가짜 웹)
+                                     · test_news_briefing.py · test_news_pipeline.py · test_news_live.py · test_news_entities.py (뉴스 저장소: conftest.py의 news_db, 가짜 웹)
                                      · test_capabilities.py · test_souls.py · test_k_super.py · test_k_app.py · test_events.py · test_group.py · test_group_workflows.py
                                      · test_boundaries.py(runtime/library/system import 경계)
                                      · test_advisory_judgement.py (계산 · 판단 검증 · 근거 장부 · 조회 전용 위임) · test_advisory_reviews.py (판단 저장 · 재평가 · 보고서 참조 A2A 전달 · 권한)
@@ -330,7 +331,7 @@ K전자 슈퍼에이전트 (LangGraph, MessagesState)
                               │ invoke
                               ▼
                        뉴스 에이전트 (LangGraph, MessagesState)
-                         model ──tool call──▶ run_company_risk_news_analysis(query, company, topics)
+                         model ──tool call──▶ run_news_briefing(query, purpose="risk", company, topics)
                                ◀── tool result ──┘        (news.json 조회)
                          model ──▶ 최종 응답 (한국어)
                               │

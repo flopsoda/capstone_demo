@@ -21,7 +21,7 @@ A2A_REQUEST = (
 )
 
 MEETING_WORKFLOW = "run_meeting_context_retrieval"
-NEWS_WORKFLOW = "run_company_risk_news_analysis"
+NEWS_WORKFLOW = "run_news_briefing"
 ADVISORY_WORKFLOW = "run_mna_review"
 KG_TOOL = "query_enterprise_kg"
 RECORD_TOOL = "record_advisory_opinion"
@@ -68,7 +68,7 @@ def test_news_agent_emits_tool_lifecycle():
     assert "tool_start" in types and "tool_end" in types
     tool_end = next(e for e in events if e["type"] == "tool_end")
     assert tool_end["tool"] == NEWS_WORKFLOW
-    assert tool_end["result"]["matched"] == 3
+    assert tool_end["result"]["company_risk"]["matched"] == 3
     assert "알파모바일" in response and "46%" in response
     assert "코어NPU" in response and "CTO" in response
 

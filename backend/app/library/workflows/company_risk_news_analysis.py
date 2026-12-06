@@ -1,5 +1,5 @@
-"""Company risk news analysis — implementation workflow behind the
-run_company_risk_news_analysis Tool (app/library/tools/).
+"""Company risk news analysis — the risk view of the news pipeline for one company: what the
+run_news_briefing Tool returns as `company_risk` when it is asked about a company with purpose="risk".
 
     articles about the company (the news pipeline's stored articles, through risk_articles())
       → topics   : narrow to the risk categories the request asks about
@@ -8,7 +8,8 @@ run_company_risk_news_analysis Tool (app/library/tools/).
       → each risk: the lead report, every report's facts, a timeline, a trend, and the
                    points a decision maker should check for that kind of risk
 
-The News Agent never touches the store directly; the tool is the boundary. Articles
+company_risk() is the whole step over the articles the pipeline found for the company; the parts below
+are pure functions. The News Agent never touches the store directly; the tool is the boundary. Articles
 without a risk (`"risk": null`) are favourable or neutral news and come back separately
 as `positive_signals`, so the agent can weigh them against the risks.
 
@@ -26,8 +27,10 @@ from collections.abc import Iterable
 from datetime import timedelta, timezone
 from typing import Any
 
+from .news.analysis import analyze_with_store
 from .news.labels import CHECK_POINTS, rule_risk, rule_sentiment
 from .news.text import similarity
+from .news.text import target as target_of
 from .news.labels import requested_categories as requested_categories
 
 
@@ -283,3 +286,31 @@ def risk_articles(rows: list[dict[str, Any]], company: str,
             article["stance"] = stance
         out.append(article)
     return out
+
+
+# ── The whole step ──────────────────────────────────────────────────────────
+
+ANALYZED = 40  # articles the model reads per request (the rest keep the keyword rules)
+
+
+def analysis_input(row: dict[str, Any]) -> dict[str, Any]:
+    body, notice = row.get("body") or "", row.get("usage_notice")
+    if body and not notice:
+        text, basis = body[:600], "body"
+    elif body:
+        text, basis = body[:200], "lead"
+    elif row.get("summary"):
+        text, basis = row["summary"][:300], "snippet"
+    else:
+        text, basis = row["title"], "title"
+    return {"id": row["id"], "title": row["title"], "outlet": row["outlet"], "text": text, "basis": basis}
+
+
+def company_risk(rows: list[dict[str, Any]], query: str, company: str, topics: list[str] | None, llm: Any,
+                 store: Any) -> dict[str, Any]:
+    """The company's risks from the articles the pipeline found for it (news/pipeline.gather, best first): the model
+    reads the ones that name the company in the headline first, then the search's order; every article's analysis
+    toward the company is stored and reused (news/analysis.py)."""
+    ranked = sorted(rows, key=lambda r: company.lower() not in r["title"].lower())
+    analyses = analyze_with_store([analysis_input(r) for r in ranked[:ANALYZED]], target_of(company), llm, store)
+    return analyze_company_risk_news(query, company, topics, articles=risk_articles(rows, company, analyses))
