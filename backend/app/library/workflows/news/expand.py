@@ -12,6 +12,9 @@ the words (text.required), each matched by any of its forms.
                (news_query_expansions); no model, or no answer within TIMEOUT: the word stands for itself (asked
                again a day later)
 
+focus_groups(): the words of a request about one company that narrow its articles ("삼성전자 HBM" → HBM) — not the
+company itself, not a kind of risk (the risk view sorts those), not a word any news may say (GENERIC: 최근, 이슈 …).
+
 Not agent-visible, no LangChain dependency: the model comes in as ask(system, user) -> text.
 """
 
@@ -37,6 +40,10 @@ _POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="news-expand")
 RETRY_AFTER = timedelta(days=1)  # a query the model did not answer is asked again after this
 
 SYSTEM = "너는 뉴스 검색어를 넓히는 도우미다. 설명 없이 JSON 객체 하나만 출력한다."
+# Words a request uses about any news: they never narrow a company's articles.
+GENERIC = frozenset({"최근", "요즘", "오늘", "이번", "관련", "관련된", "이슈", "소식", "뉴스", "기사", "동향", "현황", "정리", "알려줘", "알려", "줘",
+                     "영향", "전망", "리스크", "위험", "악재", "호재", "논란", "주요", "최신", "변화", "상황", "문제", "내용", "보도", "판단",
+                     "외부", "요인", "가능성", "있는", "있을", "어떤", "무엇", "대한", "대해"})
 
 
 def prompt(query: str, words: list[str]) -> str:
@@ -120,3 +127,15 @@ def query_groups(store: NewsStore, query: str, ask: Ask | None = None, *, now: d
     extra = model_words(store, query, plain, ask, now=now)
     return [Group(g.term, tuple(dict.fromkeys((*g.words, *extra.get(g.term, ())))), g.entity) if g.term in extra else g
             for g in out]
+
+
+def focus_groups(store: NewsStore, request: str, company: list[Group], ask: Ask | None = None, *,
+                 now: datetime | None = None) -> list[Group]:
+    """The groups of `request` that narrow the articles of `company` (its own groups): see the module docstring."""
+    mine = {g.entity or squeeze(g.term) for g in company} | {squeeze(w) for g in company for w in g.words}
+    out = []
+    for g in query_groups(store, request, ask, now=now):
+        if g.entity in mine or squeeze(g.term) in mine or categories(g.term) or squeeze(g.term) in GENERIC:
+            continue
+        out.append(g)
+    return out

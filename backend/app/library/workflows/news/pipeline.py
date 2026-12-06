@@ -223,10 +223,13 @@ def fuse(keyword: list[dict[str, Any]], semantic: list[dict[str, Any]], *, widen
 
 def gather(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, query: str, *, meaning: str | None = None,
            widen: bool = True, embedder: Embedder | None = None, days: int = 7, budget: Budget = REQUEST_BUDGET,
-           now: datetime | None = None, log: Log | None = None, ask: expand.Ask | None = None) -> dict[str, Any]:
+           now: datetime | None = None, log: Log | None = None, ask: expand.Ask | None = None,
+           focus: str | None = None) -> dict[str, Any]:
     """One request's news: collect what is due, then search everything stored by `query`'s words and by
     the meaning of `meaning` (default: the query). `widen=False` keeps only articles that name the
-    query (a company's risks): meaning then only orders them. `ask`: the chat model for the query's other words
+    query (a company's risks): meaning then only orders them. `focus` (with a company as the query): the request
+    whose other words narrow the company's articles ("삼성전자 HBM" → the HBM ones) when at least LOW_COVERAGE of
+    them match all of those words; else every article of the company stays. `ask`: the chat model for the query's other words
     (expand.py; without it entities and the risk vocabulary still widen the words). Returns {"articles": rows
     (best first, duplicates out, each with event_id), "duplicates", "freshness", "coverage"}."""
     store.migrate()  # schema and seed ready before the request's clock starts: registered articles are not "new now"
@@ -247,6 +250,12 @@ def gather(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, query: str, *,
     if named:  # what this request collected is tagged before the entities are searched
         entities.tag(store, ids=named, window_days=lookback_days(), now=now)
     keyword = store.search(groups, min_match=need, **window)
+    narrow = expand.focus_groups(store, focus, groups, ask, now=now) if focus else []
+    focused = False
+    if narrow:
+        hits = store.search(groups + narrow, min_match=need + len(narrow), **window)
+        if len(hits) >= LOW_COVERAGE:
+            keyword, focused = hits, True
     semantic: list[dict[str, Any]] = []
     if vector is not None:
         floor, margin = embedder.cutoff
@@ -285,6 +294,7 @@ def gather(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, query: str, *,
     search = {"mode": "hybrid" if vector is not None else "keyword", "keyword_matches": len(keyword),
               "groups": [{"term": g.term, **({"entity": g.entity} if g.entity else {"words": list(g.words)})} for g in groups],
               "groups_required": need,
+              **({"focus": [g.term for g in narrow], "focused": focused} if narrow else {}),
               "semantic_matches": len(semantic), "semantic_only": sum(1 for r in rows if r["id"] not in keyword_ids)}
     if embedder is not None:
         search["model"] = embedder.model

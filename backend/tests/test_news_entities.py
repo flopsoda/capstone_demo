@@ -134,3 +134,25 @@ def test_the_collector_runs_each_schema_and_tags_the_entities(news_db, tmp_path,
     done = [line for line in capsys.readouterr().out.splitlines() if line.startswith("[done]")]
     assert len(done) == 2  # every schema named, in turn
     assert '"tagged": {"org:가온반도체": 1}' in done[0] and '"tagged": {"org:가온반도체": 0}' in done[1]  # only new articles
+
+
+def test_a_companys_articles_are_narrowed_by_the_requests_topic_when_enough_have_it(news_db):
+    from app.library.workflows.news.fetch import Fetcher
+    from app.library.workflows.news.pipeline import Budget, gather
+    from tests.test_news_pipeline import FakeWeb
+
+    with news_db.connect() as conn:
+        for i, title in enumerate(("가온반도체 HBM4 엔비디아 공급 계약", "가온반도체, 청주에 HBM 패키징 라인", "HBM 수율 개선한 가온반도체 신공정")):
+            _article(conn, f"h{i}", title, "")
+        _article(conn, "e1", "가온반도체 청주 공장 준공", "")
+        _article(conn, "e2", "가온반도체 노조 협상", "")
+        entities.upsert(conn, Entity.make("가온반도체", []), source="watchlist")
+    run = {"embedder": None, "days": 7, "budget": Budget(seconds=5), "now": NOW}
+    web = Fetcher(FakeWeb({}), host_gap=0)  # the pages are gone (404): the articles keep their feed data
+    out = gather(news_db, [], web, "가온반도체", focus="가온반도체 HBM 최근 소식", **run)
+    assert {a["id"] for a in out["articles"]} == {"h0", "h1", "h2"}
+    assert out["coverage"]["search"]["focus"] == ["hbm"] and out["coverage"]["search"]["focused"] is True  # 최근 · 소식: any news
+    few = gather(news_db, [], web, "가온반도체", focus="가온반도체 준공", **run)  # one article: too few, the company's all stay
+    assert len(few["articles"]) == 5 and few["coverage"]["search"]["focused"] is False
+    risk = gather(news_db, [], web, "가온반도체", focus="가온반도체 핵심인력 이탈 리스크", **run)  # kinds of risk never narrow
+    assert len(risk["articles"]) == 5 and "focus" not in risk["coverage"]["search"]

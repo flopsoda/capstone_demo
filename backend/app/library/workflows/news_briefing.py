@@ -14,8 +14,8 @@
 "risk" adds a risk category, level and check points per topic.
 
 `company` makes it a briefing about one company: only the articles that name it (an entity of the store:
-the articles tagged with it, news/entities.py) are gathered — meaning then only orders them — and every
-analysis is toward the company. With purpose="risk" the company's risk view (company_risk_news_analysis:
+the articles tagged with it, news/entities.py) are gathered — meaning then only orders them, and the query's
+other words ("삼성전자 HBM") narrow them when enough articles have them — and every analysis is toward the company. With purpose="risk" the company's risk view (company_risk_news_analysis:
 risks by category and level, their reports over time, check points, good news) comes with it as
 `company_risk`, over the same articles and analyses.
 
@@ -256,7 +256,7 @@ def run_news_briefing(query: str, *, store: NewsStore, feeds: list[Feed], fetche
     now = now or datetime.now(KST)
     if company:
         found = gather(store, feeds, fetcher, company, meaning=query, widen=False, embedder=embedder, days=days, budget=budget,
-                       now=now, log=log, ask=ask)
+                       now=now, log=log, ask=ask, focus=query if query != company else None)
     else:
         found = gather(store, feeds, fetcher, query, embedder=embedder, days=days, budget=budget, now=now, log=log, ask=ask)
     articles = [article_from_row(r) for r in found["articles"]]
