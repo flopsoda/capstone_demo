@@ -31,8 +31,11 @@ def fake_brief(calls=None):
              "key_facts": ["매출 46% 고객"], "articles": [article("a1", "공급계약 중단"), article("a2", "공급 중단 후속", "모의경제")]},
             {"summary": f"{watch['subject']} 신공장 착공", "impact": "positive", "importance": 50, "key_facts": [],
              "articles": [article("a1", "공급계약 중단")]},  # the same source again: the same number
-        ], "company_risk": {"risks": [{"label": "고객 집중도", "level": "HIGH", "headline": "공급계약 중단", "trend": "확대",
-                                         "source": {"id": "a1", "date": "2026-11-17", "name": "가상일보"}}]}}
+        ], "company_risk": {"risks": [
+            {"label": "고객 집중도", "level": "HIGH", "headline": "공급계약 중단", "trend": "확대",  # a topic above reports it
+             "source": {"id": "a1", "date": "2026-11-17", "name": "가상일보"}},
+            {"label": "핵심인력", "level": "MEDIUM", "headline": "CTO 사임", "trend": "단일 보도",
+             "source": {"id": "a9", "date": "2026-11-16", "name": "모의경제"}}]}}
     return brief
 
 
@@ -85,13 +88,14 @@ def test_a_briefing_numbers_its_sources_and_names_the_records_it_relates_to(news
     assert calls == [("뉴로엣지", 1, "뉴로엣지"), ("조용한주제", 1, None)]  # a company by its entity
     assert kg.asked[0] == ("ceo@example.com", 4, "뉴로엣지", ["뉴로엣지"])  # the records the user may read
     content = row["content"]
-    assert [c["n"] for c in content["citations"]] == [1, 2] and content["citations"][0]["url"] == "https://t.example/a1"
+    assert [c["n"] for c in content["citations"]] == [1, 2, 3] and content["citations"][0]["url"] == "https://t.example/a1"
     first = content["subjects"][0]
-    assert [t["cites"] for t in first["topics"]] == [[1, 2], [1]] and first["risks"][0]["cites"] == [1]
+    assert [t["cites"] for t in first["topics"]] == [[1, 2], [1]]
+    assert [(r["headline"], r["cites"]) for r in first["risks"]] == [("CTO 사임", [3])]  # only a risk no topic reports
     assert first["so_what_method"] == "rule" and first["so_what_refs"] == ["MTG-2026-11-03-01-D1"]  # active decisions only
     assert "관련 회사 기록(영향 판정 아님): MTG-2026-11-03-01-D1" in first["so_what"]
     text = row["text"]
-    assert "[뉴로엣지]" in text and "- 리스크 고객 집중도 높음: 공급계약 중단 (확대) [1]" in text
+    assert "[뉴로엣지]" in text and "- 리스크 핵심인력 중간: CTO 사임 — 단일 보도 [3]" in text
     assert "뉴로엣지 최대 고객 공급계약 중단 (부정) [1][2]" in text and "[조용한주제]\n- 이 기간에 새 소식이 없습니다." in text
     assert "[1] 가상일보 2026-11-17 「공급계약 중단」 https://t.example/a1" in text
     assert "**" not in text and "#" not in text  # plain text for the chat and mail
@@ -156,7 +160,8 @@ def test_a_watched_companys_briefing_over_the_registered_news(news_db, monkeypat
     row = news_watch.build(NEWS_STORE, news_watch.Watcher("ceo@example.com"), "daily", brief=brief, now=NOW)
     s = row["content"]["subjects"][0]
     assert [c["id"] for c in row["content"]["citations"]] == ["NEWS-2026-11-17-01"]
-    assert s["risks"][0]["label"] == "고객 집중도" and "공급계약 중단" in s["risks"][0]["headline"]
+    assert [t["cites"] for t in s["topics"]] == [[1]] and s["risks"] == []  # the risk's story is the topic: told once
+    assert "공급계약 중단" in row["text"]
     assert "NEWS" not in row["text"] and "[1]" in row["text"]  # sources by number, not by internal id
 
 

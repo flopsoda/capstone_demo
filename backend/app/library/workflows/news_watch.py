@@ -288,10 +288,15 @@ def build(store: NewsStore, watcher: Watcher, cadence: str, *, brief: Brief, kg:
         for t in (result.get("topics") or [])[:MAX_TOPICS]:
             topics.append({"summary": t.get("summary", ""), "impact": t.get("impact") or t.get("sentiment") or "neutral",
                            "importance": t.get("importance"), "facts": (t.get("key_facts") or [])[:2],
-                           **({"risk": f"{t['risk']['label']} {t['risk']['level']}"} if t.get("risk") else {}),
+                           **({"risk": f"{t['risk']['label']} {LEVEL_LABEL.get(t['risk']['level'], t['risk']['level'])}"} if t.get("risk") else {}),
                            "cites": [cite(a) for a in (t.get("articles") or [])[:SOURCES_PER_TOPIC]]})
+        # The company's risks that no topic above already reports (a topic carries the story, with its risk label).
+        shown = {n for t in topics for n in t["cites"]}
         risks = []
-        for r in ((result.get("company_risk") or {}).get("risks") or [])[:MAX_RISKS]:
+        for r in ((result.get("company_risk") or {}).get("risks") or []):
+            ids = {(r.get("source") or {}).get("id"), *(x.get("id") for x in r.get("timeline") or [])}
+            if any(number.get(i) in shown for i in ids if i) or len(risks) >= MAX_RISKS:
+                continue
             src = {**(r.get("source") or {}), "headline": r.get("headline")}
             risks.append({"label": r["label"], "level": r["level"], "headline": r["headline"], "trend": r.get("trend"),
                           "cites": [cite(src)] if src.get("id") else []})
@@ -328,12 +333,12 @@ def render(content: dict[str, Any], period_from: datetime, period_to: datetime) 
         if not s["topics"] and not s["risks"]:
             lines.append("- 이 기간에 새 소식이 없습니다.")
             continue
+        for tp in s["topics"]:
+            risk = f", 리스크 {tp['risk']}" if tp.get("risk") else ""
+            lines.append(f"- {tp['summary']} ({IMPACT_LABEL.get(tp['impact'], tp['impact'])}{risk}) {_cites(tp['cites'])}")
         for r in s["risks"]:
             lines.append(f"- 리스크 {r['label']} {LEVEL_LABEL.get(r['level'], r['level'])}: {r['headline']}"
-                         + (f" ({r['trend']})" if r.get("trend") else "") + f" {_cites(r['cites'])}")
-        for tp in s["topics"]:
-            risk = f", {tp['risk']}" if tp.get("risk") else ""
-            lines.append(f"- {tp['summary']} ({IMPACT_LABEL.get(tp['impact'], tp['impact'])}{risk}) {_cites(tp['cites'])}")
+                         + (f" — {r['trend']}" if r.get("trend") else "") + f" {_cites(r['cites'])}")
         if s["so_what"]:
             lines.append(f"- 우리에게: {s['so_what']}")
     if content["citations"]:
