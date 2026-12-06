@@ -231,7 +231,7 @@ backend/
       a2a.py                         A2A client 메커니즘: 상대 system의 A2A 표면에 요청(+ principal · 토큰)을 보내고 최종 응답을 받음 (lifecycle은 observe 콜백으로)
     library/                         공용 Capability 라이브러리 (system을 import하지 않음)
       skills/                        specialist_delegation, meeting_context_analysis, meeting_minutes_writing, meeting_follow_up, inbound_task_requests, news_briefing, mna_feasibility_review, enterprise_knowledge (Skill 본문)
-      tools/                         run_news_briefing — make_run_news_briefing(store); run_mna_review — make_<tool>(path) factory; query_enterprise_kg — make_query_enterprise_kg(KG_STORE);
+      tools/                         run_news_briefing — make_run_news_briefing(store); manage_news_watchlist — make_news_watch(store, kg); run_mna_review — make_<tool>(path) factory; query_enterprise_kg — make_query_enterprise_kg(KG_STORE);
                                      run_meeting_context_retrieval, save_meeting_minutes, run_action_item_tracking, update_action_item, run_meeting_schedule,
                                      manage_mail_outbox, run_task_requests — make_<tool>(store) factory;
                                      correct_transcript — make_transcript_correction(store, glossary, agent): 회의 Agent 앞의 녹음 변환본 교정 + 다시 교정하는 Tool;
@@ -250,7 +250,8 @@ backend/
         outbox.py                    메일 발송함: 회의록 · 업무 배정 · 회의 안내 · 기한 알림 생성, 주소 자동 탐색(로그인 이메일 → 임직원 연락처), 자동 SMTP 발송, 재발송 · 취소 · 주소 정정
         mail_actions.py              메일로 진행 보고: 업무 배정 · 기한 알림 메일의 완료 · 진행 중 · 막힘 버튼(서명된 30일 링크, 로그인 없음) → /api/mail-action
         directory.py                 메일 받는 사람의 등록 이메일 조회 (gateway 내부 API)
-        jobs.py                      배경 작업: 메일 발송(매분) · 기한 알림 · 주소 재조회 · 만료 transcript 삭제(매일) · 결정 감시(10분마다 새 기사) · KG 동기화(10분마다)
+        jobs.py                      배경 작업: 메일 발송(매분) · 기한 알림 · 주소 재조회 · 만료 transcript 삭제(매일) · 결정 감시(10분마다 새 기사) · KG 동기화(10분마다) · 관심 목록 브리핑(10분마다 확인)
+        news_watch.py                관심 목록(사용자별 기업 · 주제)과 일간 · 주간 브리핑: 출처 번호, KG의 결정 · 전제와 잇는 So-What, 저장 · 배경 작업
         decision_watch.py            결정의 전제 · 조건 감시: 새 기사 × 전제 → broken | at_risk 판정(chat model) · 알림 메일, 결정 검토(금액 비교 · 재검토 회의안)
         subjects.py                  회의 주제: Agent가 준 이름 · 이어지는 회의 · 회의명 단어로 정함, 주제 없는 이전 회의 채우기
         meeting_control.py           회의 관제: 주제별 상태 · 회의 목록(진행 중 · 예정 · 완료) · 담당자별 할 일 · 날짜별 활동 (desk `control`)
@@ -296,7 +297,7 @@ backend/
         agents/
           k_super.py                 K전자 슈퍼에이전트: AGENT_ID · IDENTITY + Registry 위임 Tool (Super core)
           meeting.py                 미팅 에이전트: AGENT_ID · IDENTITY + Registry Skill 4개 / Tool 7개(회의 조회 · 회의록 저장 · 진행 조회 · 진행 갱신 · 일정 · 메일 발송함 · 업무 요청)
-          news.py                    뉴스 에이전트: AGENT_ID · IDENTITY + Registry Skill/Tool(run_news_briefing)
+          news.py                    뉴스 에이전트: AGENT_ID · IDENTITY + Registry Skill/Tool(run_news_briefing · manage_news_watchlist)
           advisory.py                경영자문 에이전트: AGENT_ID · IDENTITY + Registry Skill/Tool(KG · run_mna_review · 판단 기록 · 이전 판단 조회 · 미팅/뉴스 조회 위임)
         tools/
           delegate_to_*.py           K Super → 미팅 / 뉴스 / 경영자문 위임 Tool (라이브러리 factory + K 설명; delegation_start/end 발행, 최종 응답만 반환, 사용자가 쓸 수 없는 Agent면 delegation_skipped)
@@ -305,7 +306,7 @@ backend/
         data/news.json               뉴스 저장소 초기 데이터 (가상 기사 8건: 매체 도메인, 기사별 사건 키, 리스크 · 핵심 사실 분석 포함)
         data/companies.json          인수 대상 기업 합성 데이터룸 (NeuroEdge 사업계획 · DCF 가정 · 재무상태 · 고객 · 계약 · 특허 · 인력 · 통합비용, 기준일 2026-11-10)
   tests/                             test_workflow.py · test_meeting_records.py · test_meeting_delivery.py (회의 저장소 필요: conftest.py의 meeting_db) · test_news_workflow.py
-                                     · test_news_briefing.py · test_news_pipeline.py · test_news_live.py · test_news_entities.py (뉴스 저장소: conftest.py의 news_db, 가짜 웹)
+                                     · test_news_briefing.py · test_news_pipeline.py · test_news_live.py · test_news_entities.py · test_news_watch.py (뉴스 저장소: conftest.py의 news_db, 가짜 웹)
                                      · test_capabilities.py · test_souls.py · test_k_super.py · test_k_app.py · test_events.py · test_group.py · test_group_workflows.py
                                      · test_boundaries.py(runtime/library/system import 경계)
                                      · test_advisory_judgement.py (계산 · 판단 검증 · 근거 장부 · 조회 전용 위임) · test_advisory_reviews.py (판단 저장 · 재평가 · 보고서 참조 A2A 전달 · 권한)

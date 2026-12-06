@@ -29,14 +29,15 @@ from .agents.meeting import run_meeting_agent
 from .agents.news import run_news_agent
 from .tools.correct_transcript import TRANSCRIPT_CORRECTION
 from .tools import request_k_electronics_review as k_a2a
+from .tools.manage_news_watchlist import NEWS_WATCH
 from .tools.run_decision_review import DECISION_WATCH
 
 app = FastAPI(title="Group agent system", version="0.5.0")
 # Observer streams end on shutdown so uvicorn --reload can restart; the meeting store's mail /
-# reminder jobs and the decision watch (news against the premises of the decisions in force) start
-# with the app (only when MEETINGS_BACKGROUND_JOBS=1) and stop with it.
+# reminder jobs, the decision watch (news against the premises of the decisions in force) and the users' news briefings
+# start with the app (only when MEETINGS_BACKGROUND_JOBS=1) and stop with it.
 STOP = shutdown_signal(app, on_start=lambda stop: start_meeting_jobs(
-    MEETING_STORE, stop, watch=DECISION_WATCH.scan, kg=lambda: KG_STORE.watch_pass(ask_model)))
+    MEETING_STORE, stop, watch=DECISION_WATCH.scan, kg=lambda: KG_STORE.watch_pass(ask_model), briefings=NEWS_WATCH.run_due))
 
 
 @app.get("/api/health")

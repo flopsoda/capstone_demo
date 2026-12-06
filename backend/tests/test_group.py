@@ -80,6 +80,7 @@ def test_group_registry_content():
         "manage_mail_outbox": ("tool", {"meeting"}),
         "news_briefing": ("skill", {"news"}),
         "run_news_briefing": ("tool", {"news"}),
+        "manage_news_watchlist": ("tool", {"news"}),
         "mna_feasibility_review": ("skill", {"advisory"}),
         "run_mna_review": ("tool", {"advisory"}),
         "enterprise_knowledge": ("skill", {"advisory"}),

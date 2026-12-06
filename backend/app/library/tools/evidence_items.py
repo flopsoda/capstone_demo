@@ -80,6 +80,13 @@ def news_briefing(result: dict[str, Any]) -> Iterator[Item]:
         yield from risk_news(result["company_risk"], src)
 
 
+def news_watch(result: dict[str, Any]) -> Iterator[Item]:
+    """A watchlist briefing's numbered sources."""
+    src = "manage_news_watchlist"
+    for c in ((result.get("briefing") or {}).get("citations") or []):
+        yield _article(c, src, cite=c.get("n"))
+
+
 def enterprise_kg(result: dict[str, Any]) -> Iterator[Item]:
     src = "query_enterprise_kg"
     for m in result.get("meetings") or []:

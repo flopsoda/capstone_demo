@@ -28,6 +28,7 @@ from .tools.delegate_to_advisory_agent import delegate_to_advisory_agent
 from .tools.delegate_to_meeting_agent import delegate_to_meeting_agent
 from .tools.delegate_to_news_agent import delegate_to_news_agent
 from .tools.manage_mail_outbox import manage_mail_outbox
+from .tools.manage_news_watchlist import manage_news_watchlist
 from .tools.run_news_briefing import run_news_briefing
 from .tools.run_action_item_tracking import run_action_item_tracking
 from .tools.run_meeting_context_retrieval import run_meeting_context_retrieval
@@ -68,6 +69,7 @@ CAPABILITIES: tuple[Capability, ...] = (
     # News Agent
     Capability(NEWS_BRIEFING, frozenset({NEWS})),
     Capability(run_news_briefing, frozenset({NEWS})),
+    Capability(manage_news_watchlist, frozenset({NEWS})),
     # Management Advisory Agent
     Capability(MNA_FEASIBILITY_REVIEW, frozenset({ADVISORY})),
     Capability(run_mna_review, frozenset({ADVISORY})),

@@ -41,7 +41,7 @@ Group Super Agent
 Subsidiary Super Agent
        │
        ├── Meeting Agent ──▶ run_meeting_context_retrieval
-       ├── News Agent ─────▶ run_news_briefing
+       ├── News Agent ─────▶ run_news_briefing · manage_news_watchlist
        └── Management Advisory Agent ──▶ query_enterprise_kg · run_mna_review · record_advisory_opinion
                                          └─(조회 전용 위임)▶ Meeting / News Agent
                 │
@@ -153,7 +153,7 @@ User        → Specialist Agent   (직접 대화)
 - Registry가 허용한 Capability:
   - Meeting: Skill `meeting_context_analysis`(조회·정리 · 브리핑 지침), `meeting_minutes_writing`(transcript → 초안 → 확정 지침), `meeting_follow_up`(진행 추적 · 갱신 · 일정 지침),
     Tool `run_meeting_context_retrieval`, `save_meeting_minutes`, `run_action_item_tracking`, `update_action_item`, `run_meeting_schedule` ([3.3](#33-workflow-tool)).
-  - News: Skill `news_briefing`(뉴스 브리핑 · 기업 리스크 보고 지침, 응답 형식), Tool `run_news_briefing`(뉴스 Tool 하나: 주제 동향 브리핑, `company`를 주면 그 기업 기사만, `purpose="risk"`면 기업 리스크 `company_risk`까지). News Agent는 외부 뉴스만 다루며 회의 저장소 · 기업 검토 자료를 읽지 않는다 (둘을 잇는 일은 결과를 함께 가진 Super Agent의 몫).
+  - News: Skill `news_briefing`(뉴스 브리핑 · 기업 리스크 보고 지침, 응답 형식), Tool `run_news_briefing`(뉴스 Tool 하나: 주제 동향 브리핑, `company`를 주면 그 기업 기사만, `purpose="risk"`면 기업 리스크 `company_risk`까지), `manage_news_watchlist`(사용자별 관심 목록과 일간 · 주간 브리핑). News Agent는 외부 뉴스만 다루며 회의 저장소 · 기업 검토 자료를 읽지 않는다 (둘을 잇는 일은 결과를 함께 가진 Super Agent의 몫).
   - Advisory (2026-11-22 재설계): Skill `mna_feasibility_review`(스스로 조사 → Tool로 계산 → 직접 판단 → 기록 · 보고서), `enterprise_knowledge`(지식 그래프를 근거별로 읽는 지침),
     Tool `query_enterprise_kg` · `run_mna_review`(사실 · 수치만, 권고 없음) · `record_advisory_opinion` · `add_advisory_details`(판단 검증 · 저장 · 보고서 참조, 두 번에 나눠 기록) · `lookup_advisory_reviews`(저장된 이전 판단),
     `ask_meeting_agent` · `ask_news_agent`(미팅 · 뉴스 Agent에 대한 **조회 전용 위임** — Specialist가 다른 Specialist를 부르는 유일한 경로, 3.4).
@@ -173,7 +173,7 @@ Workflow Tool은 **Agent가 아니다**.
 ```text
 Meeting Agent   → run_meeting_context_retrieval · save_meeting_minutes · run_action_item_tracking · update_action_item · run_meeting_schedule
                   · manage_mail_outbox · run_task_requests (K만) · correct_transcript · run_decision_review (Group만)
-News Agent      → run_news_briefing
+News Agent      → run_news_briefing · manage_news_watchlist
 Advisory Agent  → query_enterprise_kg · run_mna_review · record_advisory_opinion · add_advisory_details · lookup_advisory_reviews (+ ask_meeting_agent · ask_news_agent: 조회 전용 위임)
 ```
 
@@ -252,7 +252,8 @@ Advisory Agent  → query_enterprise_kg · run_mna_review · record_advisory_opi
     Super Agent 위임 경로(`run_meeting_agent`의 delegation)에는 변환본이 오지 않으므로 이 단계가 없다.
   - **배경 작업.** `jobs.start_meeting_jobs`(app lifespan, `MEETINGS_BACKGROUND_JOBS=1`일 때만): 매분 발송 대기 메일을 SMTP(`SMTP_*`, 미설정이면 대기)로 발송(5회 실패하면 failed,
     발송 대기가 된 지 3일이 지난 메일은 늦게 보내지 않고 failed — 메일 서버를 나중에 설정했을 때 지난 안내가 한꺼번에 나가지 않도록),
-    매일 `MEETINGS_DAILY_HOUR`(9시 KST)부터 기한 알림 · 주소 재조회 · 만료 transcript 삭제, system이 결정 감시를 주면 `MEETINGS_WATCH_INTERVAL`(600초)마다 새 기사 대조 (시작할 때 한 번 먼저). schema별 advisory lock.
+    매일 `MEETINGS_DAILY_HOUR`(9시 KST)부터 기한 알림 · 주소 재조회 · 만료 transcript 삭제, system이 결정 감시를 주면 `MEETINGS_WATCH_INTERVAL`(600초)마다 새 기사 대조 (시작할 때 한 번 먼저),
+    system이 관심 목록 브리핑을 주면 `NEWS_BRIEFING_INTERVAL`(600초)마다 할 때가 된 브리핑 만들기(`news_watch.run_due`). schema별 advisory lock.
   - **결정 감시 (2026-11-03, `decision_watch.py`, Tool `run_decision_review` · Skill `decision_review`, Group).** 회의록의 결정(결정 · 의결 · 기준)에 회의에서 밝힌 전제 · 조건을
     `save_meeting_minutes`의 `decisions[].premises`(kind premise | condition, `review_when`, `watch` 단어)로 남긴다. 배경 작업이 system 뉴스 저장소(데이터 파일로 등록된 기사와 피드로 모은 기사, 조회 기간의 최신 300건 — 2026-11-21; 저장소가 없으면 `data/news.json`)의 새 기사를
     `watch` 단어로 거른 뒤 system의 chat model에게 전제마다 broken · at_risk · none을 묻고(전제 × 기사 한 번씩, 모델 오류면 at_risk · 단어 일치), 흔들린 전제는 상태를 바꾸고
@@ -297,6 +298,14 @@ Advisory Agent  → query_enterprise_kg · run_mna_review · record_advisory_opi
   정렬은 HIGH → MEDIUM → LOW, 같은 수준이면 대표 보도 최신순. `"risk": null`인 기사는 리스크가 아닌 우호적 보도로 `positive_signals`에 따로 담는다.
   반환은 dict (`matched` = 리스크 수, `risks[]`에 `category, label, level, headline, summary, key_facts, source{id,date,name,url?}` + `report_count, outlet_count, first_reported, last_reported, trend`(단일 보도 / 확대 / 완화 / 지속; 분류된 기사는 매체마다 표현이 달라 완화로 보지 않는다), 규칙으로 분류한 기사가 3곳 이상 매체에 실리면 수준을 한 단계 올리고 `escalated_by_coverage`로 표시, `timeline[]`(오래된 순), `check_points[]`(리스크 종류별 확인 사항), `positive_signals[]`: 같은 이야기는 하나로 묶고 `outlet_count`가 큰 순, `outlet_tone[]`: 매체별 부정·긍정·중립 기사 수와 논조 — 우호/비우호/중립, 기사 2건 미만은 판단 보류).
   뉴스는 공개 자료라 호출 사용자(principal)에 따라 결과가 달라지지 않는다.
+- **관심 목록과 정기 브리핑 (2026-12-06, `library/workflows/news_watch.py`, Tool `manage_news_watchlist`).** 사용자(run의 principal, 모델 인자 아님)마다 지켜볼 기업 · 주제(최대 10개)를 두고(`news_watches`, `sql/005`),
+  기업은 엔티티로(`entities.py`: 그 이름이 따로 쓰인 기사만, 기업 데이터의 엔티티가 있으면 그것에 별칭을 더함, 추가할 때 조회 기간 전체를 태깅), 그 밖은 주제로 본다. `purpose="risk"`면 기업의 리스크 항목도, `cadence`는 `daily` | `weekly`.
+  브리핑 하나(`build`) = 대상마다 뉴스 브리핑 workflow(`run_news_briefing`, 기업은 `company`, 기간 1일 · 7일, 상위 3개 사건) → 출처 번호(같은 기사는 같은 번호, 매체 · 날짜 · 제목 · 링크만 — 기사 원문은 넣지 않음) →
+  So-What: 지식 그래프(`KGStore.query`, 사용자가 볼 수 있는 회의 기록만 — 목록을 바꿀 때의 그룹 · 등급을 저장해 배경 작업에서도 같은 권한으로 읽음)의 유효한 결정 · 전제 · 보도된 관계 · 판정된 영향을
+  채팅 모델에 주고 "우리에게 어떤 의미인가"를 1~2문장으로, 근거 [번호]와 결정 ref를 문장 안에(주지 않은 번호 · ref는 버림). 모델이 없거나 답이 쓸 수 없으면 브리핑의 so_what과 "관련 회사 기록(영향 판정 아님)"으로 결정을 나열한다.
+  결과는 일반 텍스트와 구조(`news_briefings`: 대상별 주제 · 리스크 · so-what · 회사 기록, 출처 목록)로 저장한다. 배경 작업(`run_due`)이 매일 `NEWS_BRIEFING_HOUR`(7시 KST)부터 일간,
+  `NEWS_BRIEFING_WEEKDAY`(0 = 월요일)에 주간 브리핑을 사용자마다 한 번 만든다((사용자, 주기, 기간 끝) 고유). Tool의 `briefing`은 최근 브리핑을 돌려주고, 없거나 하루가 지났으면(또는 `refresh`) 지금 만든다.
+  A2A · 조회 전용 위임으로 온 요청은 목록을 읽기만 한다. 브리핑은 채팅에서 읽는다 — 메일 · 메신저 발송과 브리핑 사이의 경보는 아직 없다(12장 32번).
 - **경영자문 (2026-11-22 재설계, `library/workflows/advisory/`).** 정보 수집 · 판단은 Advisory LLM이, 사실 확인 · 계산은 Tool이, 일관성 확인은 검증기가 맡는다.
   예전 규칙 기반 workflow(`mna_review` · `mna_scenario` · `mna_executive_summary`, 임계값으로 권고를 확정)는 지웠다.
   - `run_mna_review(query, company, price_trillion_krw?, scenarios?, criteria?)` → `analysis.analyze`: 기업 데이터(system의 `data/companies.json`, **합성 데이터** — `data_room.source`)에서
@@ -435,6 +444,7 @@ systems/k_electronics/
 | `run_decision_review` | tool | `meeting` (Group) | `make_decision_watch(MEETING_STORE, data/news.json).tool` → `library/workflows/decision_watch.review_decisions` (같은 객체의 `scan()`이 배경 작업의 기사 대조) |
 | `news_briefing` | skill | `news` | `library/skills/news_briefing.py` |
 | `run_news_briefing` | tool | `news` | `systems/k_electronics/tools/run_news_briefing.py` = `make_run_news_briefing(NEWS_STORE)` → `library/workflows/news_briefing.run_news_briefing` (기업 리스크는 `company_risk_news_analysis.company_risk`) |
+| `manage_news_watchlist` | tool | `news` | `systems/k_electronics/tools/manage_news_watchlist.py` = `make_news_watch(NEWS_STORE, KG_STORE).tool` → `library/workflows/news_watch.manage` (같은 객체의 `run_due`가 배경 작업의 브리핑) |
 | `mna_feasibility_review` | skill | `advisory` | `library/skills/mna_feasibility_review.py` |
 | `run_mna_review` | tool | `advisory` | `systems/k_electronics/tools/run_mna_review.py` = `make_run_mna_review(data/companies.json)` → `library/workflows/advisory/analysis.analyze` |
 | `enterprise_knowledge` | skill | `advisory` | `library/skills/enterprise_knowledge.py` |
@@ -778,6 +788,7 @@ LLM: `backend/app/runtime/llm.py` — 기본은 `ChatOllama`, Ollama Cloud(`http
 | `backend/tests/test_news_pipeline.py` | 아니오 (가짜 웹, 저장소 테스트는 테스트 DB) | 피드 파싱(RSS · Atom · sitemap · EUC-KR · 깨진 XML), URL identity, 본문 추출 · 정제 · fallback · `usage_notice`, robots · 차단 · 봇 확인 페이지 · 연결 오류, schema 버전 적용, 발견 · 본문 예산 · TTL · 중복 저장 방지 · 실패 기록 · 본문 검색 |
 | `backend/tests/test_news_live.py` | 아니오 (가짜 웹 + 테스트 DB) | 요청 한 번으로 전체 파이프라인, 두 번째 요청은 저장소 재사용(요청 0건) · 사건 id 유지, 다른 매체 후속 보도가 기존 사건에 합류, live 브리핑의 출처 · freshness · coverage, 두 Tool의 live 계약(`risks[].source.id`), live 리스크 view가 기사별 risk · stance를 씀, 기사 분석 저장 · 재사용(두 번째 요청은 사건 분석만), 통신사 기사 독립 보도 1회 집계, DB 중단 시 오류 결과, 초기 데이터 반복 등록 시 중복 없음 · id · 날짜 · 사건 유지 · KG 조회, 등록 기사와 RSS 기사가 한 저장소에서 함께 검색 · 분석(모델에는 분석이 없는 새 기사만), 하이브리드 검색(가짜 임베더: 키워드가 놓친 기사를 의미로 찾음 · 벡터 저장과 재사용 · 양쪽에서 찾은 기사 우선 · 모델 장애 시 키워드 fallback · 의미 검색이 다른 기업 기사를 리스크에 넣지 않음), 실제 `embeddinggemma`로 개념형 질의(로컬 Ollama 없으면 skip) |
 | `backend/tests/test_news_entities.py` | 아니오 (테스트 DB) | 엔티티 id = KG id, 이름 규칙(조사 · 긴 이름 · 띄어쓰기 · 제외 이름 · 동명의 확인 낱말), 태깅(새 기사만 · 이름이 바뀌면 전체 · 엔티티 검색은 태깅된 기사만), 낱말 묶음 대부분 맞춤 · 맞힌 순, 리스크 낱말 · 모델 표기 확장(질의별 저장 · 실패 시 하루 뒤), N2 질의("K바이오 핵심인력 이탈"), 주기 수집의 여러 schema · 태깅 |
+| `backend/tests/test_news_watch.py` | 아니오 (테스트 DB) | 관심 목록(사용자별, 기업 = 엔티티, 로그인 · 쓰기 권한), 브리핑의 출처 번호(같은 기사 같은 번호) · 리스크 · 새 소식 없음 · 일반 텍스트, So-What(회사 기록의 유효한 결정만 · 모델 답에서 주지 않은 번호 · ref 버림 · 규칙 fallback), `briefing` 재사용과 하루 지나면 새로, 배경 작업(시각 전 없음 · 사용자마다 한 번 · 주간 요일), 실제 브리핑 workflow로 K 등록 기사(11/17 공급계약 중단) 브리핑 |
 | `backend/tests/test_advisory_judgement.py` | 아니오 | 경영자문 계산(DCF가 데이터의 현금흐름에서 계산 · 데이터를 바꾸면 값이 바뀜, 고객 손실 시나리오가 매출 · FCF · 가치 · 발주 비율로 이어짐, 가격 · 할인율 · 특허 손실, 권고 없음), 판단 검증(모르는 id · 근거 없는 수치 · 미충족 회의 기준 · 관점별 수치 · 조건 · 평가 가격 · 재평가), 근거 장부 합치기, 조회 전용 위임(A2A run에서도 쓰기 없음), 순환 위임 거부, 위임 Tool은 tool 이벤트 대신 위임 이벤트 |
 | `backend/tests/test_advisory_reviews.py` | 아니오 (테스트 DB) | scripted model로 경영자문이 미팅 Agent에 직접 조회 → 계산 → 근거 없는 수치 거부 후 고쳐 기록 → 저장(등급 3 · 회의 코드) → 낮은 등급은 못 봄, 재평가가 이전 판단을 조회 · 인용, 조회 위임 중 리마인더 거부, 보고서 참조가 K → Group A2A로(코드로 수집, a2a_end · 답변 첨부 줄) · Group `/api/reports`가 K에서 PDF를 가져옴, K `/api/a2a/reports`의 등급 확인 |
 | `backend/tests/test_advisory_report.py` | 아니오 (나눔 글꼴 없으면 렌더 테스트 skip) | 투자심의 보고서 PDF (최초 · 재평가 + 이전 판단 · 데이터가 적은 기업 · 근거 없는 판단에서도 생성, 파일명, 주 분석 선택) |
@@ -1016,7 +1027,10 @@ Step 7·8을 real로 바꾸는 대신, 시스템을 **같은 플랫폼 기반 �
         모델이 인자 이름을 흔히 다르게 쓰는 경우(시나리오 이름 · 중첩, 회의 기준 · 관점 필드 이름, 조건 문자열)는 받아 주고, 모르는 이름은 오류로 돌려준다.
     (e) Open WebUI에 보고서 카드 · 내려받기를 띄우려면 navitech gateway · loader.js 변경이 필요하다(`a2a_end.artifacts` → 카드, `POST /api/reports` 중계). Vite UI에는 보고서 열람 화면을 두지 않았다.
     (f) 보고서 PDF는 나눔고딕이 있어야 만든다(`REPORT_FONT_DIR`, agent-backend 이미지에는 `fonts-nanum`). 저장된 판단은 지우지 않는다(보존 기간 없음).
-
+32. **뉴스 브리핑의 전달과 경보 (미결정, 2026-12-06).** 관심 목록 브리핑은 저장되고 채팅(`manage_news_watchlist` `briefing`)에서 읽는다. 산학협력 제안서의 "정해진 시각의 브리핑 메일 · 메신저 발송"과
+    브리핑 사이의 경보(부정 보도 급증, HIGH 리스크, 결정 전제를 흔드는 기사)는 아직 없다. 정할 것: (a) 채널 — 회의 메일 발송함(`outbox`, 회의 schema · `kind` 제약)을 넓힐지, 뉴스 전용 발송을 둘지, 메신저(Telegram 등) 봇;
+    (b) 경보 기준(임계값) — 무엇을 셀지(대상별 부정 기사 수 · 독립 매체 수 · 리스크 수준 · 평소 대비 증가)와 하루 최대 횟수 · 중복 억제; (c) 받는 사람의 설정(조용한 시간, 채널 선택).
+    결정 감시(`decision_watch.py`)는 이미 결정 전제를 흔드는 기사를 메일로 알리는 경보이므로 같은 발송 경로를 쓰는 것이 자연스럽다. 브리핑은 기사 원문을 담지 않는다(제목 · 매체 · 날짜 · 링크와 시스템의 요약 · 분석만).
 
 ---
 

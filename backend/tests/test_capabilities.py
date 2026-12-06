@@ -27,6 +27,7 @@ def test_registry_lists_capabilities_with_permissions():
         "run_task_requests": ("tool", {"meeting"}),
         "news_briefing": ("skill", {"news"}),
         "run_news_briefing": ("tool", {"news"}),
+        "manage_news_watchlist": ("tool", {"news"}),
         "mna_feasibility_review": ("skill", {"advisory"}),
         "run_mna_review": ("tool", {"advisory"}),
         "enterprise_knowledge": ("skill", {"advisory"}),
@@ -62,7 +63,7 @@ def test_tool_definition_is_the_source_of_truth():
     # (manage_mail_outbox's `email` is a recipient address the user gives, not the requester's identity.)
     assert not any({"principal", "viewer", "email", "clearance", "caller"} & set(get_capability(n).impl.args) for n in (
         "run_meeting_context_retrieval", "save_meeting_minutes", "run_action_item_tracking", "update_action_item", "run_meeting_schedule",
-        "run_task_requests"))
+        "run_task_requests", "manage_news_watchlist"))
     assert not {"principal", "viewer", "clearance", "caller"} & set(get_capability("manage_mail_outbox").impl.args)
 
     cap = get_capability("run_news_briefing")
@@ -101,7 +102,7 @@ def test_each_agent_gets_only_its_subset():
         "manage_mail_outbox", "run_task_requests",
     ]
     assert [c.name for c in capabilities_for("news")] == [
-        "news_briefing", "run_news_briefing",
+        "news_briefing", "run_news_briefing", "manage_news_watchlist",
     ]
     assert [c.name for c in capabilities_for("advisory")] == [
         "mna_feasibility_review", "run_mna_review", "enterprise_knowledge", "query_enterprise_kg",

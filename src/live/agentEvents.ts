@@ -211,6 +211,37 @@ function newsBriefingBlocks(result: unknown): MessageBlock[] {
   return [...head, ...risk, { kind: "label", text: "주요 이슈" }, ...result.topics.flatMap(newsTopicBlocks), ...tail];
 }
 
+/** Shape returned by manage_news_watchlist (backend news_watch.py): the user's list, or a briefing as plain text. */
+interface NewsWatchResult {
+  error?: string;
+  note?: string;
+  watches?: { subject: string; kind: string; purpose: string; cadence: string }[];
+  schedule?: string;
+  briefing?: { text: string; made_at: string } | null;
+}
+
+const CADENCE_TEXT: Record<string, string> = { daily: "매일", weekly: "매주" };
+
+function newsWatchBlocks(result: unknown): MessageBlock[] {
+  if (!isObject(result)) return [{ kind: "text", text: JSON.stringify(result, null, 2) }];
+  const r = result as NewsWatchResult;
+  if (r.error) return [{ kind: "text", text: r.error }];
+  if (r.briefing) return [{ kind: "label", text: `브리핑 (${r.briefing.made_at} 작성)` }, { kind: "text", text: r.briefing.text }];
+  const blocks: MessageBlock[] = [];
+  if (r.note) blocks.push({ kind: "text", text: r.note });
+  if (r.watches) {
+    blocks.push({ kind: "label", text: `관심 목록 ${r.watches.length}개` });
+    if (r.watches.length) {
+      blocks.push({
+        kind: "list",
+        items: r.watches.map((w) => `${w.subject} (${w.kind === "company" ? "기업" : "주제"} · ${CADENCE_TEXT[w.cadence] ?? w.cadence}${w.purpose === "risk" ? " · 리스크" : ""})`),
+      });
+    }
+  }
+  if (r.schedule) blocks.push({ kind: "label", text: r.schedule });
+  return blocks;
+}
+
 /**
  * Shapes returned by the Advisory Tools (backend/app/library/workflows/advisory): run_mna_review gives facts and
  * computed figures (each with an id and a display string) but no recommendation; the recommendation is the advisory
@@ -298,6 +329,8 @@ function resultBlocks(tool: string, result: unknown): MessageBlock[] {
       return meetingContextBlocks(result);
     case "run_news_briefing":
       return newsBriefingBlocks(result);
+    case "manage_news_watchlist":
+      return newsWatchBlocks(result);
     case "run_mna_review":
       return mnaReviewBlocks(result);
     case "record_advisory_opinion":

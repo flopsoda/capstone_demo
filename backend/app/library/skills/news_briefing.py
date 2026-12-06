@@ -4,11 +4,12 @@ risk view (company_risk) into a risk report."""
 from __future__ import annotations
 
 from ...runtime.capabilities import Skill
+from ..tools.manage_news_watchlist import TOOL_NAME as WATCH_TOOL
 from ..tools.run_news_briefing import TOOL_NAME
 
 NEWS_BRIEFING = Skill(
     name="news_briefing",
-    description="요청한 주제 · 기업의 최근 뉴스를 수집·분석해 경영진용 브리핑이나 기업 리스크 보고로 정리하는 방법.",
+    description="요청한 주제 · 기업의 최근 뉴스를 수집·분석해 경영진용 브리핑이나 기업 리스크 보고로 정리하고, 관심 목록과 정기 브리핑을 다루는 방법.",
     instructions=f"""\
 - 뉴스는 반드시 Workflow Tool({TOOL_NAME})로 가져온다. 기억이나 추측으로 뉴스를 만들어내지 않는다.
 - query에는 요청에서 검색할 주제를 1~3단어 핵심어로 넘긴다 (예: "삼성전자 최근 이슈 알려줘" → "삼성전자",
@@ -39,5 +40,10 @@ NEWS_BRIEFING = Skill(
   3) 시사점(So-What) — so_what이 있으면 그 내용을, 없으면 주요 이슈에서 근거가 분명한 것만 1~2문장.
   4) 알림 — negative_alerts에 든 주제가 있으면 "부정 기사 알림"으로 한 줄씩.
   5) 매체별 논조 — outlet_tone(기사별 보도 관점을 매체마다 모은 것)에서 "판단 보류"가 아닌 매체가 있을 때만 한 줄.
+- 관심 목록 · 정기 브리핑은 {WATCH_TOOL}로 다룬다. "삼성전자 뉴스를 매일 받아보고 싶어", "HBM 시장 지켜봐 줘" → action "add"
+  (기업이면 kind "company"와 확실히 아는 다른 이름 aliases, 산업 · 시장 · 규제면 kind "topic"; 리스크 위주면 purpose "risk",
+  "매주"면 cadence "weekly"). "내 관심 목록" → "list", "빼 줘" → "remove", "오늘 브리핑 보여줘" → "briefing"("새로", "지금"이면 refresh true).
+  추가 · 변경 뒤에는 무엇을 언제 받는지(결과의 schedule) 한 줄로 알린다.
+- 브리핑(action "briefing")을 보여줄 때는 briefing.text를 그대로 보여 준다(출처 번호 포함). 고쳐 쓰거나 줄이지 않고, 끝에 할 말이 있으면 한 줄만 덧붙인다.
 - 불필요한 서론과 결론은 생략한다.""",
 )
