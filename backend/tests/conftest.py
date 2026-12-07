@@ -57,6 +57,7 @@ def _host(address) -> str:
 @pytest.fixture(autouse=True)
 def no_embedding_model(monkeypatch):
     monkeypatch.setenv("NEWS_EMBED_MODEL", "none")
+    monkeypatch.setenv("MEETING_EMBED_PROVIDER", "none")
 
 
 @pytest.fixture(autouse=True)
@@ -67,6 +68,7 @@ def no_conversation_memory(request, monkeypatch):
     monkeypatch.delenv("MEMORY_ANONYMOUS_USER", raising=False)
     if not request.node.get_closest_marker("network"):
         monkeypatch.setenv("MEMORY_EMBED_PROVIDER", "none")
+        monkeypatch.setenv("MEMORY_EXTRACT_PREFERENCES", "off")
 
 
 @pytest.fixture(autouse=True)

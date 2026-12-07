@@ -263,3 +263,125 @@ def test_a_memory_that_fails_does_not_fail_the_run(super_memory, monkeypatch):
     recalled = next(e for e in events if e["type"] == "tool_end")
     assert recalled["result"] == {"error": "기억을 불러오지 못했습니다: RuntimeError"}
     assert [e["type"] for e in events][-2:] == ["agent_end", "done"]
+
+
+# ---------------------------------------------------------------------------
+# Tier-1 standing preferences, deictic expansion and recency decay
+# ---------------------------------------------------------------------------
+
+
+def test_tier1_preference_is_recalled_even_on_unrelated_topic(meeting_db, monkeypatch):
+    from app.library.workflows.memory.extractor import RuleBasedPreferenceExtractor
+
+    monkeypatch.setenv("MEMORY_ENABLED", "1")
+    monkeypatch.setenv("MEMORY_MIN_SIMILARITY", "0.4")
+    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams(), RuleBasedPreferenceExtractor())
+    mem.remember(run(), "앞으로 보고는 CFO 관점으로 작성해 줘", "알겠습니다. CFO 관점으로 정리하겠습니다.", [])
+    # Completely different topic — episodic similarity won't match, yet Tier-1 standing rule must appear.
+    recall = mem.recall(run(), "유럽 법인 현지 노무 이슈 확인해 줘")
+    assert recall.result["memories"] == []
+    assert len(recall.result["preferences"]) == 1
+    assert recall.result["preferences"][0]["topic"] == "보고 관점"
+    assert "CFO 관점" in recall.result["preferences"][0]["content"]
+    assert "[사용자 지시 · 선호]" in recall.context and "CFO 관점" in recall.context
+
+
+def test_tier1_preference_supersedes_old_rule_and_supports_revocation(meeting_db, monkeypatch):
+    from app.library.workflows.memory.extractor import RuleBasedPreferenceExtractor
+
+    monkeypatch.setenv("MEMORY_ENABLED", "1")
+    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams(), RuleBasedPreferenceExtractor())
+    mem.remember(run(), "앞으로 보고는 CFO 관점으로 작성해 줘", "네.", [])
+    mem.remember(run(), "이제 보고는 CTO 관점으로 바꿔서 작성해 줘", "네, CTO 관점으로 바꾸겠습니다.", [])
+    recall = mem.recall(run(), "유럽 법인 일정 알려줘")
+    assert [p["topic"] for p in recall.result["preferences"]] == ["보고 관점"]
+    assert "CTO 관점" in recall.result["preferences"][0]["content"]
+    assert "CFO 관점" not in recall.result["preferences"][0]["content"]
+    with GROUP_STORE.connect() as conn:
+        statuses = [r["status"] for r in conn.execute("SELECT status FROM mem_preferences ORDER BY id")]
+    assert statuses == ["superseded", "active"]
+
+    mem.remember(run(), "보고 관점 규칙 취소해 줘", "네, 취소했습니다.", [])
+    after = mem.recall(run(), "유럽 법인 일정 알려줘")
+    assert after.result["preferences"] == []
+
+
+def test_tier1_preferences_are_isolated_per_user(meeting_db, monkeypatch):
+    from app.library.workflows.memory.extractor import RuleBasedPreferenceExtractor
+
+    monkeypatch.setenv("MEMORY_ENABLED", "1")
+    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams(), RuleBasedPreferenceExtractor())
+    mem.remember(run("ceo@example.com"), "앞으로 항상 3줄 요약으로 보고해 줘", "네.", [])
+    assert len(mem.recall(run("ceo@example.com"), "아무 질문").result["preferences"]) == 1
+    assert mem.recall(run("staff@example.com"), "아무 질문").result["preferences"] == []
+
+
+def test_deictic_request_over_short_limit_expands_with_substantive_history(memory):
+    memory.remember(run(), "브라이트셀 지분 투자 한도는 3천억 원으로 하자", "알겠습니다.", [])
+    # Over 15 chars, contains deictic "그 회사", and previous line is filler "응"
+    request = (
+        "[이전 대화]\n"
+        "사용자: 브라이트셀 지분 투자 건 검토하자\n"
+        "AI: 네, 검토하겠습니다.\n"
+        "사용자: 응\n"
+        "AI: 계속 진행하겠습니다.\n\n"
+        "[현재 요청]\n"
+        "아까 말한 그 회사 지분 투자 한도가 얼마였지?"
+    )
+    recall = memory.recall(run(), request)
+    assert recall.result["query"].startswith("브라이트셀 지분 투자 건 검토하자")
+    assert [m["request"] for m in recall.result["memories"]] == ["브라이트셀 지분 투자 한도는 3천억 원으로 하자"]
+
+
+def test_recency_decay_prefers_newer_exchange(meeting_db, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    monkeypatch.setenv("MEMORY_ENABLED", "1")
+    monkeypatch.setenv("MEMORY_MIN_SIMILARITY", "0.2")
+    monkeypatch.setenv("MEMORY_RECENCY_DAYS", "30")
+    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams())
+    # Insert 5 similar turns (MAX_TURNS = 4): make the first one 180 days old so recency decay drops it in favour of newer turns.
+    old_text = "뉴로엣지 인수 조건은 1안으로 검토해 줘"
+    mem.remember(run(), old_text, "알겠습니다.", [])
+    with GROUP_STORE.connect() as conn:
+        conn.execute("UPDATE mem_turns SET created_at = %s WHERE user_text = %s",
+                     (datetime.now(timezone.utc) - timedelta(days=180), old_text))
+    for i in range(2, 6):
+        mem.remember(run(), f"뉴로엣지 인수 조건은 {i}안으로 검토해 줘", "알겠습니다.", [])
+    recall = mem.recall(run(), "뉴로엣지 인수 조건 검토해 줘")
+    recalled_texts = [m["request"] for m in recall.result["memories"]]
+    assert len(recalled_texts) == 4
+    assert old_text not in recalled_texts
+
+
+def test_crashing_extractor_still_keeps_episodic_turn(meeting_db, monkeypatch):
+    class BrokenExtractor:
+        def extract(self, user_text, response, existing):
+            raise RuntimeError("llm down")
+
+    monkeypatch.setenv("MEMORY_ENABLED", "1")
+    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams(), BrokenExtractor())
+    mem.remember(run(), "앞으로 CFO 관점으로 보고해 줘", "알겠습니다.", [])
+    assert _turns() == 1
+
+
+def test_llm_preference_extractor_parses_json_and_handles_bad_output(monkeypatch):
+    from app.library.workflows.memory import extractor as mod
+
+    class StubLLM:
+        def __init__(self, text):
+            self.text = text
+
+        def invoke(self, _messages):
+            return AIMessage(content=self.text)
+
+    monkeypatch.setattr(
+        mod, "get_chat_model",
+        lambda: StubLLM('```json\n{"actions": [{"action": "upsert", "category": "instruction", "topic": "보고 관점", "content": "CFO 관점 중심", "replaces_id": 7}]}\n```'),
+    )
+    actions = mod.LLMPreferenceExtractor().extract("이제 CFO 관점으로 바꿔줘", "네", [{"id": 7, "category": "instruction", "topic": "보고 관점", "content": "CEO 관점"}])
+    assert len(actions) == 1
+    assert (actions[0].action, actions[0].topic, actions[0].replaces_id) == ("upsert", "보고 관점", 7)
+
+    monkeypatch.setattr(mod, "get_chat_model", lambda: StubLLM("not valid json"))
+    assert mod.LLMPreferenceExtractor().extract("테스트", "네", []) == []

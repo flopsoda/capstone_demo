@@ -100,3 +100,113 @@ def test_scenario_02_items_have_people_states_notes_and_reachable_owners(monkeyp
     assert [(m["to"], m["email"], m["status"]) for s in sent for m in s["mail_queued"]] == [
         ("박지훈 (CFO)", "jihoon.park@kelec.example.com", "approved"), ("이서연 (CTO)", "cto.demo@example.org", "approved")]
     assert [s["item"]["status"] for s in sent] == ["open", "blocked"]  # reminding changes nothing on the items
+
+
+# ---------------------------------------------------------------------------
+# Hybrid semantic + keyword meeting context retrieval
+# ---------------------------------------------------------------------------
+
+
+class _ConceptEmbedder:
+    """Offline stand-in embedder mapping conceptual synonyms onto shared vector axes."""
+
+    name = "test:concepts"
+    _AXES = (
+        ("가격", "밸류에이션", "상한", "인수", "뉴로엣지", "neuroedge", "2.5조", "설계팀", "npu"),
+        ("설비", "공장", "파운드리", "3나노", "수율", "capex", "예산", "증설"),
+        ("유럽", "해외", "법인", "조직", "합병", "통합", "영업인력", "이탈", "노무"),
+    )
+
+    def _vec(self, text: str) -> list[float]:
+        low = text.lower()
+        v = [float(sum(1 for kw in axis if kw in low)) for axis in self._AXES]
+        norm = sum(x * x for x in v) ** 0.5
+        return [x / norm for x in v] if norm else [0.0, 0.0, 0.0]
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._vec(text)
+
+    def embed_documents(self, texts):
+        return [self._vec(t) for t in texts]
+
+
+def test_hybrid_meeting_search_matches_paraphrase_that_keyword_misses():
+    # "밸류에이션 상한선" shares no keyword score >= 3 with MTG-2026-09-15, so keyword-only returns 0.
+    kw_only = retrieve_meeting_context("밸류에이션 상한선 얼마였지?", [], use_semantic=False)
+    assert kw_only["matched"] == 0 and kw_only["search"]["mode"] == "keyword"
+
+    hybrid = retrieve_meeting_context("밸류에이션 상한선 얼마였지?", [], embedder=_ConceptEmbedder())
+    assert hybrid["search"]["mode"] == "hybrid"
+    assert [m["id"] for m in hybrid["meetings"]] == ["MTG-2026-09-15"]
+
+
+def test_hybrid_meeting_search_enforces_viewer_clearance():
+    # First warm up embeddings as EXECUTIVE (clearance 4) so MTG-2026-09-15 (대외비, 3) is in meeting_embeddings.
+    emb = _ConceptEmbedder()
+    assert [m["id"] for m in retrieve_meeting_context("밸류에이션 상한선", [], embedder=emb)["meetings"]] == ["MTG-2026-09-15"]
+    # STAFF (clearance 2) must NEVER retrieve MTG-2026-09-15 even via semantic search.
+    staff_out = retrieve_meeting_context("밸류에이션 상한선", [], viewer=STAFF, embedder=emb)
+    assert "MTG-2026-09-15" not in [m["id"] for m in staff_out["meetings"]]
+
+
+def test_hybrid_meeting_search_falls_back_to_keyword_when_embedder_down():
+    from app.library.workflows.news.embed import EmbedUnavailable
+
+    class DownEmbedder:
+        name = "test:down"
+
+        def embed_query(self, text):
+            raise EmbedUnavailable("embedder offline")
+
+        def embed_documents(self, texts):
+            raise EmbedUnavailable("embedder offline")
+
+    out = retrieve_meeting_context("NeuroEdge M&A", ["NeuroEdge"], embedder=DownEmbedder())
+    assert out["search"]["mode"] == "keyword" and "error" in out["search"]
+    assert [m["id"] for m in out["meetings"]] == ["MTG-2026-09-15"]
+
+
+def test_finalizing_and_correcting_minutes_updates_meeting_embedding(monkeypatch):
+    from app.library.workflows import meeting_embeddings, meeting_minutes
+
+    monkeypatch.setenv("MEETINGS_CONFIRM_GROUPS", "*")
+    monkeypatch.setattr(meeting_embeddings, "meeting_embedder", lambda: _ConceptEmbedder())
+
+    draft = meeting_minutes.save_minutes(
+        store=MEETING_STORE, viewer=EXECUTIVE,
+        title="해외 지사 합병 검토", date="2026-10-20",
+        summary="유럽 영업 지사 합병 논의",
+        decisions=[{"speaker": "CEO", "statement": "해외 법인 통합 초안"}],
+        action_items=[{"text": "법무 검토", "owner": "법무팀", "due": "2026-11-10"}],
+        finalize=False,
+    )
+    assert draft["status"] == "draft"
+    with MEETING_STORE.connect() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM meeting_embeddings").fetchone()["n"] == 0
+
+    final = meeting_minutes.save_minutes(
+        store=MEETING_STORE, viewer=EXECUTIVE,
+        meeting_id=draft["meeting_id"],
+        title="해외 지사 합병 검토", date="2026-10-20",
+        summary="유럽 영업 지사 합병 확정",
+        decisions=[{"speaker": "CEO", "statement": "해외 법인 통합 확정"}],
+        action_items=[{"text": "법무 검토", "owner": "법무팀", "due": "2026-11-10"}],
+        finalize=True,
+    )
+    assert final["finalized"] is True
+    with MEETING_STORE.connect() as conn:
+        row1 = conn.execute("SELECT model, content_hash FROM meeting_embeddings").fetchone()
+    assert row1 is not None and row1["model"] == "test:concepts"
+
+    meeting_minutes.save_minutes(
+        store=MEETING_STORE, viewer=EXECUTIVE,
+        meeting_id=draft["meeting_id"],
+        title="해외 지사 합병 검토", date="2026-10-20",
+        summary="유럽 영업 지사 합병 정정 (노무 조건 추가)",
+        decisions=[{"speaker": "CEO", "statement": "해외 법인 통합 및 노무 보호 대책 확정"}],
+        action_items=[{"text": "법무 검토", "owner": "법무팀", "due": "2026-11-10"}],
+        correction_reason="노무 조건 반영",
+    )
+    with MEETING_STORE.connect() as conn:
+        row2 = conn.execute("SELECT model, content_hash FROM meeting_embeddings").fetchone()
+    assert row2["content_hash"] != row1["content_hash"]

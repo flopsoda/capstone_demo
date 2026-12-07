@@ -17,7 +17,18 @@ from datetime import date
 from typing import Any
 
 from .compliance import clock
+from .meeting_embeddings import (
+    SEMANTIC_MARGIN,
+    ensure_meeting_embeddings,
+    meeting_embedder,
+    min_similarity as meeting_min_similarity,
+    search_by_meaning,
+)
 from .meeting_store import OPEN_STATUSES, OWNER_LABEL, PERSON_LABEL, VISIBLE, MeetingStore, Viewer, decision_ref, kst_date, parse_date, time_label, today_kst
+from .memory.embedding import MemoryEmbedder
+from .news.embed import EmbedUnavailable
+
+_RRF_K = 60
 
 
 _MIN_TOKEN_LEN = 2
@@ -145,6 +156,7 @@ def _load(store: MeetingStore, viewer: Viewer, *, meeting_id: str | None, date_f
     for m in meetings:
         own = [d for d in decisions if d["meeting_id"] == m["id"]]
         out.append({
+            "_db_id": m["id"],
             "id": m["code"],
             "date": kst_date(m["starts_at"]),
             "time": time_label(m["starts_at"], m["ends_at"]),
@@ -167,10 +179,14 @@ def _load(store: MeetingStore, viewer: Viewer, *, meeting_id: str | None, date_f
     return out
 
 
+def _public(meeting: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in meeting.items() if k != "_db_id"}
+
+
 def visible_meetings(store: MeetingStore, viewer: Viewer, *, meeting_id: str | None = None,
                      today: date | None = None) -> list[dict[str, Any]]:
     """Every meeting the viewer may see, in the shape below and unscored: final minutes (or the one asked for by id)."""
-    return _load(store, viewer, meeting_id=meeting_id, date_from=None, date_to=None, today=today or today_kst())
+    return [_public(m) for m in _load(store, viewer, meeting_id=meeting_id, date_from=None, date_to=None, today=today or today_kst())]
 
 
 def retrieve_meeting_context(
@@ -184,9 +200,13 @@ def retrieve_meeting_context(
     date_to: str | None = None,
     limit: int = 3,
     today: date | None = None,
+    embedder: MemoryEmbedder | None = None,
+    use_semantic: bool = True,
 ) -> dict[str, Any]:
     """The store is the system's own (bound by its Tool); `viewer` is who asks.
-    Meetings the viewer may not see are never loaded, so they cannot match."""
+    Meetings the viewer may not see are never loaded, so they cannot match.
+    Combines keyword scoring with pgvector semantic search via RRF when an embedding model is configured;
+    falls back cleanly to keyword-only search when embeddings are off or unavailable."""
     topics = topics or []
     try:
         start, end = parse_date(date_from), parse_date(date_to)
@@ -194,15 +214,72 @@ def retrieve_meeting_context(
         return {"query": query, "topics": topics, "matched": 0, "meetings": [], "error": "날짜는 YYYY-MM-DD 형식이어야 합니다."}
     meetings = _load(store, viewer, meeting_id=meeting_id, date_from=start, date_to=end, today=today or today_kst())
     if meeting_id:
-        matches = meetings[:1]  # asked by id: no scoring, drafts included
+        matches = [_public(m) for m in meetings[:1]]  # asked by id: no scoring, drafts included
+        return {"query": query, "topics": topics, "matched": len(matches), "meetings": matches}
+
+    # 1. Keyword ranking (existing deterministic scorer)
+    kw_ranked = sorted(
+        ((score_meeting(m, query, topics), m) for m in meetings),
+        key=lambda pair: (-pair[0], pair[1]["date"]),
+    )
+    best_kw = kw_ranked[0][0] if kw_ranked else 0
+    kw_threshold = max(_MIN_SCORE, best_kw // 2)
+    kw_hits = [m for s, m in kw_ranked if s >= kw_threshold]
+
+    # 2. Semantic ranking (pgvector cosine over finalized visible meetings)
+    emb = (embedder if embedder is not None else meeting_embedder()) if use_semantic else None
+    search_text = f"{query} {' '.join(topics)}".strip()
+    sem_hits: list[dict[str, Any]] = []
+    search_meta: dict[str, Any] = {"mode": "keyword", "keyword_hits": len(kw_hits)}
+
+    if emb is not None and search_text and meetings:
+        floor = meeting_min_similarity()
+        try:
+            embedded_now = ensure_meeting_embeddings(store, meetings, emb)
+            q_vec = emb.embed_query(search_text)
+            raw_sem = search_by_meaning(
+                store, viewer, emb.name, q_vec,
+                date_from=start, date_to=end, limit=max(limit * 3, 10), floor=floor,
+            )
+            best_sem = raw_sem[0]["similarity"] if raw_sem else 0.0
+            sem_threshold = max(floor, best_sem - SEMANTIC_MARGIN)
+            sem_hits = [r for r in raw_sem if r["similarity"] >= sem_threshold]
+            search_meta = {
+                "mode": "hybrid",
+                "model": emb.name,
+                "min_similarity": floor,
+                "keyword_hits": len(kw_hits),
+                "semantic_hits": len(sem_hits),
+                "embedded_now": embedded_now,
+            }
+        except EmbedUnavailable as e:
+            search_meta = {"mode": "keyword", "keyword_hits": len(kw_hits), "error": str(e)}
+
+    # 3. Fuse rankings (RRF when semantic search ran; otherwise pure keyword order)
+    if search_meta["mode"] != "hybrid":
+        matches = [_public(m) for m in kw_hits[:limit]]
     else:
-        ranked = sorted(
-            ((score_meeting(m, query, topics), m) for m in meetings),
-            key=lambda pair: (-pair[0], pair[1]["date"]),
-        )
-        # Absolute floor plus a relative one: a meeting that scores far below the
-        # best match only shares an incidental keyword (e.g. "투자") with the query.
-        best = ranked[0][0] if ranked else 0
-        threshold = max(_MIN_SCORE, best // 2)
-        matches = [m for s, m in ranked if s >= threshold][:limit]
-    return {"query": query, "topics": topics, "matched": len(matches), "meetings": matches}
+        by_code = {m["id"]: m for m in meetings}
+        fused: dict[str, dict[str, Any]] = {}
+        for rank, m in enumerate(kw_hits, 1):
+            entry = fused.setdefault(m["id"], {"meeting": m, "score": 0.0, "channels": []})
+            entry["score"] += 1.0 / (_RRF_K + rank)
+            entry["channels"].append("keyword")
+        for rank, r in enumerate(sem_hits, 1):
+            m = by_code.get(r["id"])
+            if m is None:
+                continue
+            entry = fused.setdefault(m["id"], {"meeting": m, "score": 0.0, "channels": []})
+            entry["score"] += 1.0 / (_RRF_K + rank)
+            entry["channels"].append("semantic")
+
+        ordered = sorted(fused.values(), key=lambda x: (-x["score"], x["meeting"]["date"]))
+        if ordered:
+            # If the top match is backed by both keyword and semantic, drop weak single-channel tail hits.
+            best_score = ordered[0]["score"]
+            has_consensus = len(ordered[0]["channels"]) == 2
+            if has_consensus:
+                ordered = [x for x in ordered if x["score"] >= best_score * 0.6]
+        matches = [_public(x["meeting"]) for x in ordered[:limit]]
+
+    return {"query": query, "topics": topics, "matched": len(matches), "meetings": matches, "search": search_meta}
