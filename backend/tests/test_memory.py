@@ -266,54 +266,91 @@ def test_a_memory_that_fails_does_not_fail_the_run(super_memory, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Tier-1 standing preferences, deictic expansion and recency decay
+# Tier-1 standing instructions (manage_user_preferences), deictic expansion and recency
 # ---------------------------------------------------------------------------
 
-
-def test_tier1_preference_is_recalled_even_on_unrelated_topic(meeting_db, monkeypatch):
-    from app.library.workflows.memory.extractor import RuleBasedPreferenceExtractor
-
-    monkeypatch.setenv("MEMORY_ENABLED", "1")
-    monkeypatch.setenv("MEMORY_MIN_SIMILARITY", "0.4")
-    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams(), RuleBasedPreferenceExtractor())
-    mem.remember(run(), "앞으로 보고는 CFO 관점으로 작성해 줘", "알겠습니다. CFO 관점으로 정리하겠습니다.", [])
-    # Completely different topic — episodic similarity won't match, yet Tier-1 standing rule must appear.
-    recall = mem.recall(run(), "유럽 법인 현지 노무 이슈 확인해 줘")
-    assert recall.result["memories"] == []
-    assert len(recall.result["preferences"]) == 1
-    assert recall.result["preferences"][0]["topic"] == "보고 관점"
-    assert "CFO 관점" in recall.result["preferences"][0]["content"]
-    assert "[사용자 지시 · 선호]" in recall.context and "CFO 관점" in recall.context
+RULE_REQUEST = "앞으로 나한테 보고할 때는 항상 CFO 관점으로, 금액은 억 원 단위로 정리해 줘"
 
 
-def test_tier1_preference_supersedes_old_rule_and_supports_revocation(meeting_db, monkeypatch):
-    from app.library.workflows.memory.extractor import RuleBasedPreferenceExtractor
+def test_a_rule_is_kept_only_in_the_users_own_words(memory):
+    memory.recall(run(), RULE_REQUEST)  # the run's request: what manage() may store
+    refused = memory.manage(run(), "add", topic="금액 단위",
+                            content="모든 금액은 억 원 단위로 표기한다(외화는 환율 기준을 밝히고 억 원으로 환산).")  # the model's wording
+    assert "그대로 옮겨야" in refused["error"] and refused["preferences"] == []
+    assert "error" in memory.manage(run(), "add", topic="관점", content="항상")  # too short to be a rule
+    saved = memory.manage(run(), "add", topic="보고 관점", content="보고할 때는 항상 CFO 관점으로")
+    assert saved["saved"]["action"] == "added" and saved["saved"]["topic"] == "보고 관점"
+    memory.manage(run(), "add", topic="금액 단위", content="금액은 억 원 단위로 정리해 줘")
+    assert memory.manage(run(), "add", topic="금액 단위", content="금액은 억 원 단위로 정리해 줘")["note"]  # the same rule once
+    # A new session on another topic: the rules come with their ids, whatever the episodic search finds.
+    recall = memory.recall(run(), "유럽 법인 현지 노무 이슈 확인해 줘")
+    assert [p["topic"] for p in recall.result["preferences"]] == ["보고 관점", "금액 단위"]
+    first = recall.result["preferences"][0]["id"]
+    assert f"#{first} [보고 관점] 보고할 때는 항상 CFO 관점으로" in recall.context and "manage_user_preferences" in recall.context
 
-    monkeypatch.setenv("MEMORY_ENABLED", "1")
-    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams(), RuleBasedPreferenceExtractor())
-    mem.remember(run(), "앞으로 보고는 CFO 관점으로 작성해 줘", "네.", [])
-    mem.remember(run(), "이제 보고는 CTO 관점으로 바꿔서 작성해 줘", "네, CTO 관점으로 바꾸겠습니다.", [])
-    recall = mem.recall(run(), "유럽 법인 일정 알려줘")
-    assert [p["topic"] for p in recall.result["preferences"]] == ["보고 관점"]
-    assert "CTO 관점" in recall.result["preferences"][0]["content"]
-    assert "CFO 관점" not in recall.result["preferences"][0]["content"]
+
+def test_a_rule_is_replaced_by_topic_or_id_and_revoked_by_id(memory):
+    memory.recall(run(), "앞으로 보고는 CFO 관점으로 작성해 줘")
+    old = memory.manage(run(), "add", topic="보고 관점", content="보고는 CFO 관점으로 작성해 줘")["saved"]["id"]
+    memory.recall(run(), "이제 보고는 CTO 관점으로 바꿔서 작성해 줘")
+    new = memory.manage(run(), "add", topic="보고 관점", content="보고는 CTO 관점으로 바꿔서 작성해 줘")["saved"]
+    assert new["action"] == "superseded" and new["replaced"] == [old]
+    memory.recall(run(), "기본 형식은 표로 정리해 줘")
+    by_id = memory.manage(run(), "add", topic="응답 형식", content="표로 정리해 줘", replaces_id=new["id"])["saved"]
+    assert by_id["replaced"] == [new["id"]]
     with GROUP_STORE.connect() as conn:
-        statuses = [r["status"] for r in conn.execute("SELECT status FROM mem_preferences ORDER BY id")]
-    assert statuses == ["superseded", "active"]
+        assert [r["status"] for r in conn.execute("SELECT status FROM mem_preferences ORDER BY id")] == ["superseded", "superseded", "active"]
+    assert memory.manage(run(), "revoke")["error"]  # which one: an id is needed
+    gone = memory.manage(run(), "revoke", preference_id=by_id["id"])
+    assert gone["revoked"]["topic"] == "응답 형식" and gone["preferences"] == []
+    assert "아닙니다" in memory.manage(run(), "revoke", preference_id=by_id["id"])["error"]  # already revoked
 
-    mem.remember(run(), "보고 관점 규칙 취소해 줘", "네, 취소했습니다.", [])
-    after = mem.recall(run(), "유럽 법인 일정 알려줘")
-    assert after.result["preferences"] == []
+
+def test_rules_are_each_users_own_and_never_changed_over_a2a(memory, monkeypatch):
+    memory.recall(run("ceo@example.com"), "앞으로 항상 3줄 요약으로 보고해 줘")
+    rule = memory.manage(run("ceo@example.com"), "add", topic="응답 형식", content="항상 3줄 요약으로 보고해 줘")["saved"]["id"]
+    assert memory.manage(run("staff@example.com"), "list")["preferences"] == []
+    memory.recall(run("staff@example.com"), "그거 취소해 줘")
+    assert "아닙니다" in memory.manage(run("staff@example.com"), "revoke", preference_id=rule)["error"]  # not theirs
+    assert "직접 대화" in memory.manage(run("ceo@example.com", origin="a2a"), "revoke", preference_id=rule)["error"]
+    assert "직접 대화" in memory.manage(run(None), "list")["error"]  # no user
+    assert "action" in memory.manage(run(), "delete")["error"]
+    assert [p["id"] for p in memory.manage(run("ceo@example.com"), "list")["preferences"]] == [rule]
 
 
-def test_tier1_preferences_are_isolated_per_user(meeting_db, monkeypatch):
-    from app.library.workflows.memory.extractor import RuleBasedPreferenceExtractor
+def test_the_tool_acts_for_the_runs_user_only():
+    from app.systems.group.tools.manage_user_preferences import manage_user_preferences
 
-    monkeypatch.setenv("MEMORY_ENABLED", "1")
-    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams(), RuleBasedPreferenceExtractor())
-    mem.remember(run("ceo@example.com"), "앞으로 항상 3줄 요약으로 보고해 줘", "네.", [])
-    assert len(mem.recall(run("ceo@example.com"), "아무 질문").result["preferences"]) == 1
-    assert mem.recall(run("staff@example.com"), "아무 질문").result["preferences"] == []
+    assert not {"owner", "email", "user", "user_key", "principal"} & set(manage_user_preferences.args)
+
+
+def test_the_episodic_floor_rises_only_for_a_user_with_stored_rules(memory, monkeypatch):
+    monkeypatch.delenv("MEMORY_MIN_SIMILARITY", raising=False)
+    assert memory.recall(run(), "뉴로엣지 인수 검토").result["search"]["min_similarity"] == 0.30
+    memory.recall(run(), "앞으로 보고는 CFO 관점으로 해 줘")
+    memory.manage(run(), "add", topic="보고 관점", content="보고는 CFO 관점으로 해 줘")
+    assert memory.recall(run(), "뉴로엣지 인수 검토").result["search"]["min_similarity"] == 0.36
+    assert memory.recall(run("staff@example.com"), "뉴로엣지 인수 검토").result["search"]["min_similarity"] == 0.30
+
+
+def test_the_super_agent_keeps_a_rule_in_the_users_words_and_uses_it_next_session(super_memory, monkeypatch):
+    def add(topic, content, n):
+        return AIMessage(content="", tool_calls=[{"name": "manage_user_preferences", "id": f"p{n}",
+                                                  "args": {"action": "add", "topic": topic, "content": content}}])
+
+    _, events = _chat("ceo@example.com", RULE_REQUEST, [
+        add("보고 관점", "보고할 때는 항상 CFO 관점으로", 1),
+        add("금액 단위", "모든 금액은 억 원 단위로 표기한다(외화는 환율 기준을 밝히고 환산)", 2),  # not what the user said
+        add("금액 단위", "금액은 억 원 단위로 정리해 줘", 3),
+        "저장했습니다: 보고 관점(CFO 관점), 금액 단위(억 원). 바꾸거나 취소하려면 말씀해 주세요."], monkeypatch)
+    results = [e["result"] for e in events if e["type"] == "tool_end" and e["tool"] == "manage_user_preferences"]
+    assert [bool(r.get("saved")) for r in results] == [True, False, True] and "그대로 옮겨야" in results[1]["error"]
+    model, events = _chat("ceo@example.com", "브라이트셀 실사 일정 알려줘", ["확인할 자료가 없습니다."], monkeypatch)
+    recalled = next(e for e in events if e["type"] == "tool_end" and e["tool"] == RECALL_TOOL)
+    assert [p["content"] for p in recalled["result"]["preferences"]] == ["보고할 때는 항상 CFO 관점으로", "금액은 억 원 단위로 정리해 줘"]
+    assert "보고할 때는 항상 CFO 관점으로" in model.seen[0][0].content and "환율" not in model.seen[0][0].content
+    # the Super Agent is told that rules are kept (it used to tell users it could not keep them)
+    assert "manage_user_preferences" in model.seen[0][0].content and "영구 저장 기능이 없다" in model.seen[0][0].content
 
 
 def test_deictic_request_over_short_limit_expands_with_substantive_history(memory):
@@ -338,7 +375,6 @@ def test_recency_decay_prefers_newer_exchange(meeting_db, monkeypatch):
 
     monkeypatch.setenv("MEMORY_ENABLED", "1")
     monkeypatch.setenv("MEMORY_MIN_SIMILARITY", "0.2")
-    monkeypatch.setenv("MEMORY_RECENCY_DAYS", "30")
     mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams())
     # Insert 5 similar turns (MAX_TURNS = 4): make the first one 180 days old so recency decay drops it in favour of newer turns.
     old_text = "뉴로엣지 인수 조건은 1안으로 검토해 줘"
@@ -354,34 +390,18 @@ def test_recency_decay_prefers_newer_exchange(meeting_db, monkeypatch):
     assert old_text not in recalled_texts
 
 
-def test_crashing_extractor_still_keeps_episodic_turn(meeting_db, monkeypatch):
-    class BrokenExtractor:
-        def extract(self, user_text, response, existing):
-            raise RuntimeError("llm down")
+def test_recency_never_puts_a_weak_new_exchange_over_the_best_old_one(meeting_db, monkeypatch):
+    from datetime import datetime, timedelta, timezone
 
     monkeypatch.setenv("MEMORY_ENABLED", "1")
-    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams(), BrokenExtractor())
-    mem.remember(run(), "앞으로 CFO 관점으로 보고해 줘", "알겠습니다.", [])
-    assert _turns() == 1
-
-
-def test_llm_preference_extractor_parses_json_and_handles_bad_output(monkeypatch):
-    from app.library.workflows.memory import extractor as mod
-
-    class StubLLM:
-        def __init__(self, text):
-            self.text = text
-
-        def invoke(self, _messages):
-            return AIMessage(content=self.text)
-
-    monkeypatch.setattr(
-        mod, "get_chat_model",
-        lambda: StubLLM('```json\n{"actions": [{"action": "upsert", "category": "instruction", "topic": "보고 관점", "content": "CFO 관점 중심", "replaces_id": 7}]}\n```'),
-    )
-    actions = mod.LLMPreferenceExtractor().extract("이제 CFO 관점으로 바꿔줘", "네", [{"id": 7, "category": "instruction", "topic": "보고 관점", "content": "CEO 관점"}])
-    assert len(actions) == 1
-    assert (actions[0].action, actions[0].topic, actions[0].replaces_id) == ("upsert", "보고 관점", 7)
-
-    monkeypatch.setattr(mod, "get_chat_model", lambda: StubLLM("not valid json"))
-    assert mod.LLMPreferenceExtractor().extract("테스트", "네", []) == []
+    monkeypatch.setenv("MEMORY_MIN_SIMILARITY", "0.1")
+    mem = SuperAgentMemory(MemoryStore(GROUP_STORE), Bigrams())
+    best = "브라이트셀 지분 투자 한도는 3천억 원으로 정했다"
+    mem.remember(run(), best, "알겠습니다.", [])
+    with GROUP_STORE.connect() as conn:
+        conn.execute("UPDATE mem_turns SET created_at = %s WHERE user_text = %s", (datetime.now(timezone.utc) - timedelta(days=60), best))
+    for i in range(6):  # newer exchanges that share only a word or two
+        mem.remember(run(), f"투자 일정 {i}차 회의 준비해 줘", "알겠습니다.", [])
+    recall = mem.recall(run(), "브라이트셀 지분 투자 한도가 얼마였지?")
+    # the old ×(0.5–1.0) age factor left a 60-day-old best match (≈0.57) behind four newer partial ones
+    assert len(recall.result["memories"]) == 4 and best in [m["request"] for m in recall.result["memories"]]

@@ -114,6 +114,12 @@ def is_handoff(tool: BaseTool | None) -> bool:
     return bool(tool is not None and (tool.metadata or {}).get("handoff"))
 
 
+def is_plain_super_tool(tool: Any) -> bool:
+    """A Super Agent's Tools are handoffs unless one declares otherwise (metadata handoff = False): such a Tool is run
+    with tool_start / tool_end like a specialist's."""
+    return (getattr(tool, "metadata", None) or {}).get("handoff") is False
+
+
 def execute_tool_calls(agent: str, message: AIMessage, tools: dict[str, BaseTool]) -> list[ToolMessage]:
     """Runs every tool call the model made, emitting tool_start / tool_end around each
     (a handoff Tool reports the delegation itself instead)."""
@@ -318,7 +324,10 @@ def run_specialist(spec: Specialist, graph: CompiledStateGraph, task: str, *, in
 # A Super Agent's Tools are handoffs to other agents (delegation Tools, A2A
 # client Tools). The Tools report the handoff themselves (delegation_start/end,
 # a2a_start/end) and return only the other agent's final answer, so this core
-# emits no tool_start/tool_end. Every model turn decides the next action from
+# emits no tool_start/tool_end for them. A Tool that declares it is not a handoff
+# (metadata handoff = False: the user's standing instructions, manage_user_preferences)
+# is run like a specialist's: tool_start / tool_end around it, arguments that do not
+# fit returned to the model as an error. Every model turn decides the next action from
 # the request and the results received so far: another handoff (tool call) or,
 # when nothing more is needed, the final answer (plain AI message). There is no
 # separate termination rule and the registry's tool list is not a checklist.
@@ -367,7 +376,15 @@ def build_super_graph(spec: SuperAgent) -> CompiledStateGraph:
             tool_ = tools_by_name.get(call["name"])
             if tool_ is None:
                 raise AgentError(spec.agent_id, f"알 수 없는 위임 Tool: {call['name']}")
-            result = tool_.invoke(call["args"])
+            if not is_plain_super_tool(tool_):
+                result = tool_.invoke(call["args"])
+            else:
+                emit({"type": "tool_start", "agent": spec.agent_id, "tool": call["name"], "args": dict(call["args"])})
+                try:
+                    result = tool_.invoke(call["args"])
+                except ValidationError as e:  # the arguments did not fit the Tool's schema
+                    result = argument_error(call["name"], e)
+                emit({"type": "tool_end", "agent": spec.agent_id, "tool": call["name"], "result": result})
             out.append(ToolMessage(content=str(result), tool_call_id=call["id"], name=call["name"]))
         return {"messages": out}
 
@@ -399,7 +416,8 @@ def run_super(spec: SuperAgent, graph: CompiledStateGraph, request: str, *, invo
     except Exception as e:
         raise AgentError(spec.agent_id, f"{type(e).__name__}: {e}") from e
     messages = state["messages"]
-    if invocation == "a2a" and not tool_call_names(messages):
+    handoffs = [name for name in tool_call_names(messages) if not is_plain_super_tool(spec.tools_by_name.get(name))]
+    if invocation == "a2a" and not handoffs:
         raise AgentError(spec.agent_id, f"{spec.display_name}가 어떤 에이전트에게도 업무를 맡기지 않고 응답했습니다.")
     response = final_response(messages)
     if not response:

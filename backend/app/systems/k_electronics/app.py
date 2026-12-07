@@ -14,6 +14,7 @@ from ...library.tools.correct_transcript import ask_model
 from ...library.workflows import meeting_report
 from ...library.workflows.advisory.delivery import report_pdf
 from ...library.workflows.jobs import start_meeting_jobs
+from ...library.workflows.meeting_embeddings import embed_pending
 from ...library.workflows.meeting_store import viewer_for
 from ...runtime.api import ndjson_run, run_identity, shutdown_signal, sse_events
 from ...runtime.events import new_run
@@ -27,7 +28,8 @@ from .agents.news import run_news_agent
 app = FastAPI(title="K Electronics agent system", version="0.5.0")
 # Observer streams end on shutdown so uvicorn --reload can restart; the meeting store's mail /
 # reminder jobs start with the app (only when MEETINGS_BACKGROUND_JOBS=1) and stop with it.
-STOP = shutdown_signal(app, on_start=lambda stop: start_meeting_jobs(MEETING_STORE, stop, kg=lambda: KG_STORE.watch_pass(ask_model)))
+STOP = shutdown_signal(app, on_start=lambda stop: start_meeting_jobs(MEETING_STORE, stop, kg=lambda: KG_STORE.watch_pass(ask_model),
+                                                                    embed=lambda: embed_pending(MEETING_STORE)))
 
 
 @app.get("/api/health")

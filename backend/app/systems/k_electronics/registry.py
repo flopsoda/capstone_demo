@@ -24,7 +24,9 @@ from ...library.skills.meeting_follow_up import MEETING_FOLLOW_UP
 from ...library.skills.meeting_minutes_writing import MEETING_MINUTES_WRITING
 from ...library.skills.mna_feasibility_review import MNA_FEASIBILITY_REVIEW
 from ...library.skills.specialist_delegation import SPECIALIST_DELEGATION
+from ...library.skills.user_preferences import USER_PREFERENCES
 from ...runtime.capabilities import Capability, Registry
+from .tools.manage_user_preferences import manage_user_preferences
 from .tools.delegate_to_advisory_agent import delegate_to_advisory_agent
 from .tools.delegate_to_meeting_agent import delegate_to_meeting_agent
 from .tools.delegate_to_news_agent import delegate_to_news_agent
@@ -52,6 +54,8 @@ ADVISORY = "advisory"
 CAPABILITIES: tuple[Capability, ...] = (
     # K Electronics Super
     Capability(SPECIALIST_DELEGATION, frozenset({K_SUPER})),
+    Capability(USER_PREFERENCES, frozenset({K_SUPER})),
+    Capability(manage_user_preferences, frozenset({K_SUPER})),
     Capability(delegate_to_meeting_agent, frozenset({K_SUPER})),
     Capability(delegate_to_news_agent, frozenset({K_SUPER})),
     Capability(delegate_to_advisory_agent, frozenset({K_SUPER})),

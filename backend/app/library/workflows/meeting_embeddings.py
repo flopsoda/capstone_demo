@@ -1,9 +1,18 @@
 """Semantic indexing and pgvector search for finalized meeting minutes.
 
-Reuses the memory embedding provider configuration (OpenAI / Ollama / none), overridable with
-MEETING_EMBED_PROVIDER / MEETING_EMBED_MODEL / MEETING_EMBED_API_KEY / MEETING_EMBED_URL.
+    meeting_embedder()   the configured provider: MEETING_EMBED_PROVIDER = none (default) | ollama | openai, with
+                         MEETING_EMBED_MODEL / MEETING_EMBED_URL / MEETING_EMBED_API_KEY. It does not follow the
+                         conversation memory's MEMORY_EMBED_*: meeting records leave the deployment only when this is
+                         set on purpose, and an external provider (openai) never receives a meeting above 사내 (2).
+    meeting_document()   the one text a meeting is embedded as (title, topics, summary, decisions, open issues,
+                         action items): the stored content_hash is of this text, so a vector is stale only when the
+                         minutes' content changed.
+    embed_pending()      the background pass (jobs.py, every MEETING_EMBED_INTERVAL seconds): embeds the finalized
+                         meetings whose vector is missing or stale. A search never embeds a meeting — only its query —
+                         so a meeting without a vector yet is found by its words.
+    search_by_meaning()  cosine search restricted in SQL to the finalized meetings the viewer may see.
 
-CLI to backfill/re-embed all finalized meetings in a system schema:
+CLI to backfill / re-embed every finalized meeting of a system schema:
     python -m app.library.workflows.meeting_embeddings --schema grp
 """
 
@@ -15,18 +24,11 @@ import json
 import logging
 import os
 from datetime import date
+from functools import lru_cache
 from typing import Any
 
 from .meeting_store import VISIBLE, MeetingStore, Viewer
-from .memory.embedding import (
-    DEFAULT_OLLAMA_MODEL,
-    DEFAULT_OLLAMA_URL,
-    DEFAULT_OPENAI_MODEL,
-    DEFAULT_OPENAI_URL,
-    MemoryEmbedder,
-    OllamaMemoryEmbedder,
-    OpenAIEmbedder,
-)
+from .memory.embedding import DEFAULT_OLLAMA_MODEL, DEFAULT_OLLAMA_URL, DEFAULT_OPENAI_MODEL, DEFAULT_OPENAI_URL, MemoryEmbedder, OllamaMemoryEmbedder, OpenAIEmbedder
 from .news.embed import EmbedUnavailable
 from .news.store import _vector
 
@@ -34,30 +36,40 @@ log = logging.getLogger("agents")
 
 DEFAULT_MIN_SIMILARITY = 0.34
 SEMANTIC_MARGIN = 0.08
-MAX_LAZY_BATCH = 32
+BATCH = 8                       # meetings per embedding request
+PASS_LIMIT = 64                 # meetings one background pass embeds at most
+EXTERNAL_MAX_CLASSIFICATION = 2  # an external provider gets 공개 (1) and 사내 (2) meetings only
 
 
 def _env(name: str) -> str:
     return os.environ.get(name, "").strip()
 
 
+@lru_cache(maxsize=8)
+def _embedder(provider: str, model: str, url: str, key: str) -> MemoryEmbedder:
+    # One object per configuration, so the provider's "down: retry later" pause holds across calls.
+    if provider == "ollama":
+        return OllamaMemoryEmbedder(model or DEFAULT_OLLAMA_MODEL, url or DEFAULT_OLLAMA_URL)
+    return OpenAIEmbedder(model or DEFAULT_OPENAI_MODEL, key, url or DEFAULT_OPENAI_URL)
+
+
 def meeting_embedder() -> MemoryEmbedder | None:
-    """Configured embedding provider for meetings, falling back to MEMORY_EMBED_* when MEETING_EMBED_* is unset."""
-    provider = (_env("MEETING_EMBED_PROVIDER") or _env("MEMORY_EMBED_PROVIDER") or "openai").lower()
+    """The configured provider for meetings, or None (the default): meeting search then runs by words only."""
+    provider = (_env("MEETING_EMBED_PROVIDER") or "none").lower()
     if provider in ("none", "off", "0", "false"):
         return None
-    if provider == "ollama":
-        model = _env("MEETING_EMBED_MODEL") or _env("MEMORY_EMBED_MODEL") or DEFAULT_OLLAMA_MODEL
-        url = _env("MEETING_EMBED_URL") or _env("MEMORY_EMBED_URL") or DEFAULT_OLLAMA_URL
-        return OllamaMemoryEmbedder(model, url)
-    if provider != "openai":
-        raise ValueError(f"MEETING_EMBED_PROVIDER must be openai, ollama or none, got {provider!r}")
-    key = _env("MEETING_EMBED_API_KEY") or _env("MEMORY_EMBED_API_KEY")
-    if not key:
+    if provider not in ("ollama", "openai"):
+        log.warning("MEETING_EMBED_PROVIDER must be none, ollama or openai, got %r: meeting search runs by words", provider)
         return None
-    model = _env("MEETING_EMBED_MODEL") or _env("MEMORY_EMBED_MODEL") or DEFAULT_OPENAI_MODEL
-    url = _env("MEETING_EMBED_URL") or _env("MEMORY_EMBED_URL") or DEFAULT_OPENAI_URL
-    return OpenAIEmbedder(model, key, url)
+    key = _env("MEETING_EMBED_API_KEY")
+    if provider == "openai" and not key:
+        return None
+    return _embedder(provider, _env("MEETING_EMBED_MODEL"), _env("MEETING_EMBED_URL"), key)
+
+
+def max_classification(embedder: MemoryEmbedder) -> int:
+    """The highest classification a provider may receive: an external one stops at 사내."""
+    return EXTERNAL_MAX_CLASSIFICATION if isinstance(embedder, OpenAIEmbedder) else 4
 
 
 def min_similarity() -> float:
@@ -71,27 +83,20 @@ def min_similarity() -> float:
 
 
 def meeting_document(meeting: dict[str, Any]) -> str:
-    """Plain searchable representation of one meeting's finalized minutes."""
+    """Plain searchable text of one meeting's finalized minutes (speakers and action-item status left out: a status
+    change is not new content)."""
     lines: list[str] = [f"제목: {meeting['title']}"]
-    topics = meeting.get("topics") or []
-    if topics:
-        lines.append(f"주제: {', '.join(topics)}")
+    if meeting.get("topics"):
+        lines.append(f"주제: {', '.join(meeting['topics'])}")
     if meeting.get("summary"):
         lines.append(f"요약: {meeting['summary']}")
-    decisions = meeting.get("decisions") or []
-    if decisions:
-        parts = []
-        for d in decisions:
-            speaker = f"{d['speaker']}: " if d.get("speaker") else ""
-            rationale = f" (근거: {d['rationale']})" if d.get("rationale") else ""
-            parts.append(f"- {speaker}{d['statement']}{rationale}")
-        lines.append("결정사항:\n" + "\n".join(parts))
-    issues = meeting.get("open_issues") or []
-    if issues:
-        lines.append("미결 쟁점:\n" + "\n".join(f"- {i['statement']}" for i in issues))
-    items = meeting.get("open_action_items") or []
-    if items:
-        lines.append("Action Items:\n" + "\n".join(f"- {a['text']}" for a in items))
+    if meeting.get("decisions"):
+        lines.append("결정사항:\n" + "\n".join(
+            f"- {d['statement']}" + (f" (근거: {d['rationale']})" if d.get("rationale") else "") for d in meeting["decisions"]))
+    if meeting.get("open_issues"):
+        lines.append("미결 쟁점:\n" + "\n".join(f"- {i}" for i in meeting["open_issues"]))
+    if meeting.get("action_items"):
+        lines.append("Action Items:\n" + "\n".join(f"- {a}" for a in meeting["action_items"]))
     return "\n".join(lines)[:4000]
 
 
@@ -99,96 +104,62 @@ def content_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
 
 
-def _load_meeting_for_embedding(store: MeetingStore, meeting_db_id: int) -> dict[str, Any] | None:
+def _documents(store: MeetingStore, max_class: int) -> dict[int, str]:
+    """{meeting db id: its document} for every finalized meeting up to `max_class`."""
     with store.connect() as conn:
-        m = conn.execute(
-            """SELECT m.id, m.title, m.topics, mi.summary, mi.status
-               FROM meetings m JOIN minutes mi ON mi.meeting_id = m.id
-               WHERE m.id = %s AND mi.status = 'final'""",
-            (meeting_db_id,),
-        ).fetchone()
-        if m is None:
-            return None
+        meetings = conn.execute(
+            """SELECT m.id, m.title, m.topics, mi.summary FROM meetings m JOIN minutes mi ON mi.meeting_id = m.id
+               WHERE mi.status = 'final' AND m.classification <= %s ORDER BY m.id""", (max_class,)).fetchall()
+        ids = [m["id"] for m in meetings]
         decisions = conn.execute(
-            "SELECT kind, coalesce(speaker_label, '') AS speaker, statement, rationale, resolved_by_id FROM decisions WHERE meeting_id = %s ORDER BY seq",
-            (meeting_db_id,),
-        ).fetchall()
+            """SELECT meeting_id, kind, statement, rationale, resolved_by_id FROM decisions
+               WHERE meeting_id = ANY(%s::bigint[]) ORDER BY meeting_id, seq""", (ids,)).fetchall()
         items = conn.execute(
-            "SELECT text FROM action_items WHERE meeting_id = %s ORDER BY id",
-            (meeting_db_id,),
-        ).fetchall()
-    return {
-        "db_id": m["id"],
-        "title": m["title"],
-        "topics": list(m["topics"] or []),
-        "summary": m["summary"],
-        "decisions": [d for d in decisions if d["kind"] != "issue"],
-        "open_issues": [d for d in decisions if d["kind"] == "issue" and d["resolved_by_id"] is None],
-        "open_action_items": items,
-    }
+            "SELECT meeting_id, text FROM action_items WHERE meeting_id = ANY(%s::bigint[]) ORDER BY meeting_id, id", (ids,)).fetchall()
+    out = {}
+    for m in meetings:
+        own = [d for d in decisions if d["meeting_id"] == m["id"]]
+        out[m["id"]] = meeting_document({
+            "title": m["title"], "topics": list(m["topics"] or []), "summary": m["summary"],
+            "decisions": [d for d in own if d["kind"] != "issue"],
+            "open_issues": [d["statement"] for d in own if d["kind"] == "issue" and d["resolved_by_id"] is None],
+            "action_items": [a["text"] for a in items if a["meeting_id"] == m["id"]],
+        })
+    return out
 
 
-def ensure_meeting_embeddings(
-    store: MeetingStore,
-    meetings: list[dict[str, Any]],
-    embedder: MemoryEmbedder,
-    *,
-    max_batch: int = MAX_LAZY_BATCH,
-) -> int:
-    """Embeds any finalized meeting in `meetings` lacking a fresh vector for `embedder.name`."""
-    candidates = [m for m in meetings if m.get("status") == "final" and m.get("_db_id") is not None]
-    if not candidates:
-        return 0
-    docs = {m["_db_id"]: meeting_document(m) for m in candidates}
-    hashes = {mid: content_hash(text) for mid, text in docs.items()}
-    with store.connect() as conn:
-        existing = {
-            r["meeting_id"]: r["content_hash"]
-            for r in conn.execute(
-                "SELECT meeting_id, content_hash FROM meeting_embeddings WHERE model = %s AND meeting_id = ANY(%s::bigint[])",
-                (embedder.name, list(docs.keys())),
-            )
-        }
-    todo = [mid for mid, h in hashes.items() if existing.get(mid) != h][:max_batch]
-    if not todo:
-        return 0
-    vectors = embedder.embed_documents([docs[mid] for mid in todo])
-    with store.connect() as conn:
-        for mid, vec in zip(todo, vectors):
-            conn.execute(
-                """INSERT INTO meeting_embeddings (meeting_id, model, content_hash, embedding)
-                   VALUES (%s, %s, %s, %s::vector)
-                   ON CONFLICT (meeting_id, model)
-                   DO UPDATE SET content_hash = EXCLUDED.content_hash, embedding = EXCLUDED.embedding, embedded_at = now()""",
-                (mid, embedder.name, hashes[mid], _vector(vec)),
-            )
-    return len(todo)
-
-
-def try_embed_meeting(store: MeetingStore, meeting_db_id: int, *, embedder: MemoryEmbedder | None = None) -> bool:
-    """Best-effort embedding right after finalizing or correcting minutes; never raises."""
+def embed_pending(store: MeetingStore, embedder: MemoryEmbedder | None = None, *, limit: int = PASS_LIMIT) -> dict[str, Any]:
+    """One background pass: vectors for the finalized meetings that lack a current one (at most `limit`), and none
+    for a meeting the provider may not receive (its classification was raised). Never raises for the provider."""
     emb = embedder if embedder is not None else meeting_embedder()
     if emb is None:
-        return False
+        return {}
+    max_class = max_classification(emb)
+    docs = _documents(store, max_class)
+    with store.connect() as conn:
+        removed = conn.execute(
+            """DELETE FROM meeting_embeddings e USING meetings m WHERE m.id = e.meeting_id AND e.model = %s
+               AND m.classification > %s RETURNING e.meeting_id""", (emb.name, max_class)).fetchall()
+        stamps = {r["meeting_id"]: r["content_hash"] for r in conn.execute(
+            "SELECT meeting_id, content_hash FROM meeting_embeddings WHERE model = %s", (emb.name,))}
+    stale = [mid for mid, text in docs.items() if stamps.get(mid) != content_hash(text)]
+    todo, done = stale[:limit], 0
+    out: dict[str, Any] = {"model": emb.name}
     try:
-        doc_row = _load_meeting_for_embedding(store, meeting_db_id)
-        if doc_row is None:
-            return False
-        text = meeting_document(doc_row)
-        digest = content_hash(text)
-        vec = emb.embed_documents([text])[0]
-        with store.connect() as conn:
-            conn.execute(
-                """INSERT INTO meeting_embeddings (meeting_id, model, content_hash, embedding)
-                   VALUES (%s, %s, %s, %s::vector)
-                   ON CONFLICT (meeting_id, model)
-                   DO UPDATE SET content_hash = EXCLUDED.content_hash, embedding = EXCLUDED.embedding, embedded_at = now()""",
-                (meeting_db_id, emb.name, digest, _vector(vec)),
-            )
-        return True
-    except (EmbedUnavailable, Exception) as e:
-        log.warning("meeting embedding skipped (meeting_id=%s): %s", meeting_db_id, e)
-        return False
+        for i in range(0, len(todo), BATCH):
+            batch = todo[i:i + BATCH]
+            vectors = emb.embed_documents([docs[mid] for mid in batch])
+            with store.connect() as conn:
+                for mid, vec in zip(batch, vectors):
+                    conn.execute(
+                        """INSERT INTO meeting_embeddings (meeting_id, model, content_hash, embedding) VALUES (%s, %s, %s, %s::vector)
+                           ON CONFLICT (meeting_id, model)
+                           DO UPDATE SET content_hash = EXCLUDED.content_hash, embedding = EXCLUDED.embedding, embedded_at = now()""",
+                        (mid, emb.name, content_hash(docs[mid]), _vector(vec)))
+            done += len(batch)
+    except EmbedUnavailable as e:  # the next pass tries again
+        out["error"] = str(e)
+    return out | {"embedded": done, "pending": len(stale) - done, "removed": len(removed)}
 
 
 def search_by_meaning(
@@ -237,12 +208,14 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     emb = meeting_embedder()
     if emb is None:
-        raise SystemExit("no embedding model is configured (MEETING_EMBED_PROVIDER / MEMORY_EMBED_API_KEY)")
-    store = MeetingStore(args.schema)
-    with store.connect() as conn:
-        ids = [r["id"] for r in conn.execute("SELECT m.id FROM meetings m JOIN minutes mi ON mi.meeting_id = m.id WHERE mi.status = 'final' ORDER BY m.id")]
-    done = sum(1 for mid in ids if try_embed_meeting(store, mid, embedder=emb))
-    print(json.dumps({"model": emb.name, "embedded": done, "total": len(ids)}))
+        raise SystemExit("no embedding model is configured (MEETING_EMBED_PROVIDER, MEETING_EMBED_*)")
+    store, total = MeetingStore(args.schema), {"embedded": 0, "removed": 0}
+    while True:
+        out = embed_pending(store, emb, limit=PASS_LIMIT)
+        total = {"embedded": total["embedded"] + out.get("embedded", 0), "removed": total["removed"] + out.get("removed", 0)}
+        if out.get("error") or not out.get("pending") or not out.get("embedded"):
+            break
+    print(json.dumps({"model": emb.name, **total, "pending": out.get("pending", 0), **({"error": out["error"]} if out.get("error") else {})}))
 
 
 if __name__ == "__main__":

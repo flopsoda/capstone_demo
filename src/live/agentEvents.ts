@@ -293,9 +293,46 @@ function advisoryRecordBlocks(result: unknown): MessageBlock[] {
   return blocks;
 }
 
+interface UserPreference {
+  id: number;
+  topic: string;
+  content: string;
+}
+
+interface UserPreferencesResult {
+  preferences?: UserPreference[];
+  saved?: { id: number; topic: string; content?: string; replaced?: number[] } | null;
+  revoked?: { id: number; topic: string };
+  note?: string;
+  error?: string;
+}
+
+/** manage_user_preferences: what changed (saved / revoked / refused) and the user's standing instructions now. */
+function userPreferencesBlocks(result: unknown): MessageBlock[] {
+  const r = result as UserPreferencesResult;
+  const blocks: MessageBlock[] = [];
+  if (r.saved) {
+    const replaced = r.saved.replaced?.length ? ` (#${r.saved.replaced.join(", #")} 대신)` : "";
+    blocks.push({ kind: "badge", text: `지시 저장 #${r.saved.id} ${r.saved.topic}${replaced}`, tone: "ok" });
+  }
+  if (r.revoked) blocks.push({ kind: "badge", text: `지시 취소 #${r.revoked.id} ${r.revoked.topic}`, tone: "info" });
+  if (r.error) blocks.push({ kind: "badge", text: r.error, tone: "warn" });
+  if (r.note) blocks.push({ kind: "label", text: r.note });
+  if (r.preferences) {
+    blocks.push(
+      r.preferences.length
+        ? { kind: "list", items: r.preferences.map((p) => `#${p.id} [${p.topic}] ${p.content}`) }
+        : { kind: "label", text: "저장된 지시 없음" },
+    );
+  }
+  return blocks;
+}
+
 /** Per-tool rendering of a result. Unknown tools fall back to JSON. */
 function resultBlocks(tool: string, result: unknown): MessageBlock[] {
   switch (tool) {
+    case "manage_user_preferences":
+      return userPreferencesBlocks(result);
     case "run_meeting_context_retrieval":
       return meetingContextBlocks(result);
     case "run_company_risk_news_analysis":

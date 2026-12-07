@@ -121,6 +121,13 @@ Super Agent 대화 기억: 직접 대화(Group · K Super 탭, 배포에서는 O
 .venv/bin/python -m app.library.workflows.memory.reembed --schema grp
 ```
 
+사용자가 "앞으로 보고는 CFO 관점으로"처럼 계속 적용할 지시를 말하면 Super Agent가 Tool `manage_user_preferences`로 사용자 말 그대로 저장하고, 다음 대화부터 매번 따릅니다
+("내 지시 목록", "그 지시 취소해 줘"로 확인 · 취소). 회의록 의미 검색은 `MEETING_EMBED_PROVIDER`(기본 `none`)를 켜야 하며, 벡터는 배경 작업이나 다음 명령이 만듭니다:
+
+```bash
+MEETING_EMBED_PROVIDER=ollama .venv/bin/python -m app.library.workflows.meeting_embeddings --schema grp
+```
+
 요청 한 번은 새 기사를 최대 64건(3초)까지만 임베딩하므로, 저장소를 처음 만들었거나 기사가 많이 쌓였을 때는 `--embed-only`(약 25건/초, M2 Pro 기준)로 한 번 채워 둡니다.
 
 backend 테스트:

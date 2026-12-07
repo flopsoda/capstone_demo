@@ -7,8 +7,9 @@ from __future__ import annotations
 import threading
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 from psycopg.types.json import Jsonb
@@ -17,6 +18,19 @@ from ..meeting_store import MeetingStore, StoreUnavailable
 from ..news.store import _vector
 
 SQL_DIR = Path(__file__).with_name("sql")
+
+CATEGORIES = ("instruction", "preference", "context")
+
+
+@dataclass(frozen=True)
+class PreferenceAction:
+    """One change to a user's standing instructions / preferences (manage_user_preferences)."""
+
+    action: Literal["upsert", "revoke"]
+    category: Literal["instruction", "preference", "context"]
+    topic: str
+    content: str = ""
+    replaces_id: int | None = None
 
 
 class MemoryStore:
@@ -135,14 +149,22 @@ class MemoryStore:
         rows.reverse()
         return rows
 
+    def revoke_preference(self, user_key: str, preference_id: int) -> dict[str, Any] | None:
+        """Revokes one of the user's active preferences by id. None: no such active preference of this user."""
+        with self.connect() as conn:
+            return conn.execute(
+                """UPDATE mem_preferences SET status = 'revoked', updated_at = now()
+                   WHERE id = %s AND user_key = %s AND status = 'active' RETURNING id, category, topic, content""",
+                (preference_id, user_key)).fetchone()
+
     def apply_preference_actions(
         self,
         user_key: str,
-        actions: Sequence[Any],
+        actions: Sequence[PreferenceAction],
         *,
         source_turn_id: int | None = None,
     ) -> list[dict[str, Any]]:
-        """Applies extracted upsert / revoke actions for one user in a single transaction."""
+        """Applies upsert / revoke actions for one user in a single transaction."""
         if not actions:
             return []
         applied: list[dict[str, Any]] = []

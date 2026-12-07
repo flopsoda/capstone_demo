@@ -18,6 +18,7 @@ from ...library.workflows import decision_watch, mail_actions, meeting_control, 
 from ...library.tools.correct_transcript import ask_model
 from ...library.workflows.advisory.delivery import report_pdf
 from ...library.workflows.jobs import start_meeting_jobs
+from ...library.workflows.meeting_embeddings import embed_pending
 from ...library.workflows.meeting_store import StoreUnavailable, Viewer, viewer_for
 from ...runtime.api import ndjson_run, run_identity, shutdown_signal, sse_events
 from ...runtime.events import new_run
@@ -36,7 +37,8 @@ app = FastAPI(title="Group agent system", version="0.5.0")
 # reminder jobs and the decision watch (news against the premises of the decisions in force) start
 # with the app (only when MEETINGS_BACKGROUND_JOBS=1) and stop with it.
 STOP = shutdown_signal(app, on_start=lambda stop: start_meeting_jobs(
-    MEETING_STORE, stop, watch=DECISION_WATCH.scan, kg=lambda: KG_STORE.watch_pass(ask_model)))
+    MEETING_STORE, stop, watch=DECISION_WATCH.scan, kg=lambda: KG_STORE.watch_pass(ask_model),
+    embed=lambda: embed_pending(MEETING_STORE)))
 
 
 @app.get("/api/health")

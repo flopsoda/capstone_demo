@@ -11,6 +11,8 @@ def test_registry_lists_capabilities_with_permissions():
     table = {c.name: (c.kind, set(c.allowed_agents)) for c in CAPABILITIES}
     assert table == {
         "specialist_delegation": ("skill", {"k_super"}),
+        "user_preferences": ("skill", {"k_super"}),
+        "manage_user_preferences": ("tool", {"k_super"}),
         "delegate_to_meeting_agent": ("tool", {"k_super"}),
         "delegate_to_news_agent": ("tool", {"k_super"}),
         "delegate_to_advisory_agent": ("tool", {"k_super"}),
@@ -92,6 +94,8 @@ def test_meeting_tool_reads_this_systems_store(meeting_db):
 def test_each_agent_gets_only_its_subset():
     assert [c.name for c in capabilities_for("k_super")] == [
         "specialist_delegation",
+        "user_preferences",
+        "manage_user_preferences",
         "delegate_to_meeting_agent",
         "delegate_to_news_agent",
         "delegate_to_advisory_agent",
