@@ -118,7 +118,6 @@ interface NewsTopic {
   divergent_coverage?: boolean;
   stance_by_outlet?: { outlet: string; stance: string }[];
   risk?: { label: string; level: string } | null;
-  verification?: { status: "confirmed" | "single_source"; label: string; unverified_facts: number };
   articles: { title: string; outlet: string; date: string; url?: string; content_level?: string }[];
 }
 
@@ -162,9 +161,6 @@ function newsTopicBlocks(t: NewsTopic): MessageBlock[] {
     .map((a) => `${a.date} ${a.outlet}${a.content_level ? ` (${CONTENT_LEVEL_TEXT[a.content_level] ?? a.content_level})` : ""}${a.url ? ` ${a.url}` : ""}`);
   return [
     { kind: "badge", text: `중요도 ${Math.round(t.importance)} · ${mood.text}${risk}`, tone: mood.tone },
-    ...(t.verification
-      ? [{ kind: "badge" as const, text: t.verification.label, tone: (t.verification.status === "confirmed" ? "ok" : "warn") as BadgeTone }]
-      : []),
     {
       kind: "label",
       text:
@@ -174,9 +170,6 @@ function newsTopicBlocks(t: NewsTopic): MessageBlock[] {
     },
     { kind: "text", text: t.summary },
     ...(t.key_facts.length ? [{ kind: "list" as const, items: t.key_facts }] : []),
-    ...(t.verification?.unverified_facts
-      ? [{ kind: "label" as const, text: `원문과 대조되지 않은 사실 ${t.verification.unverified_facts}개 제외` }]
-      : []),
     ...(t.implication ? [{ kind: "text" as const, text: `시사점: ${t.implication}` }] : []),
     ...(t.divergent_coverage && t.stance_by_outlet
       ? [{ kind: "label" as const, text: `보도 관점 엇갈림: ${t.stance_by_outlet.map((s) => `${s.outlet} ${STANCE_TEXT[s.stance] ?? s.stance}`).join(" · ")}` }]
