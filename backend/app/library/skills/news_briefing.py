@@ -18,6 +18,9 @@ NEWS_BRIEFING = Skill(
 - Tool 결과에 없는 내용은 답하지 않는다. topics가 비어 있으면 해당 기간 기사가 없다고 말한다. error가 있으면 그 내용을 그대로 알린다.
 - coverage.status가 "low"면 수집된 기사가 적어 결과가 제한적이라고 한 줄로 밝힌다. 기사마다 content_level(full·partial = 본문, snippet = 요약, title = 제목만)이
   있으니, 본문 없이 요약·제목만 있는 기사에 기댄 내용은 단정하지 않는다.
+- 확인 상태: 주제마다 verification이 있다. status가 "single_source"인 주제는 "단독 보도"라고 밝히고 단정하지 않는다
+  ("~라고 보도됐다"). "confirmed"면 "독립 보도 n곳에서 확인"을 붙인다. evidence_facts 중 verified가 false인 사실은
+  "(원문 대조 안 됨)"을 붙인다. 원문과 대조되지 않아 버려진 사실(unverified_facts)은 전하지 않는다.
 - 최종 응답 형식 (순서 고정):
   1) 한눈에 보기 — trend가 있으면 그대로 요약해 2~3문장. 없으면 상위 주제로 한두 문장.
   2) 주요 이슈 — 중요도(importance) 높은 순으로 주제마다 한 단락: 무슨 일인지(summary), 근거 사실(evidence_facts, 날짜 포함),

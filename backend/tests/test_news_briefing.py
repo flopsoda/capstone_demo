@@ -74,7 +74,8 @@ def fake_llm(stances=None, event=None, calls=None):
         topics = json.loads(user.split("사건별 기사:\n", 1)[1])
         return "```json\n" + json.dumps({
             "topics": [{"id": t["id"], "summary": f"요약 {t['id']}", "impact": "negative", "importance": "high",
-                        "key_facts": [{"text": "사실", "article_ids": [t["articles"][0]["id"], "made-up"]}],
+                        "key_facts": [{"text": "사실", "article_ids": [t["articles"][0]["id"], "made-up"],
+                                       "quote": t["articles"][0]["title"]}],
                         "implication": "조달 계획 점검 필요"} for t in topics],
             "trend": "공급 부족과 규제가 겹친다.", "so_what": "조달 계획을 점검해야 한다.", **(event or {}),
         }, ensure_ascii=False) + "\n```"
@@ -87,7 +88,8 @@ def test_llm_fills_summaries_trend_and_so_what():
     assert out["analysis"] == "llm" and out["trend"] and out["so_what"] and out["article_analysis"] == ["llm"]
     top = out["topics"][0]
     assert top["summary"] == "요약 topic-1" and top["impact"] == "negative" and top["sentiment"] == "negative"
-    assert top["evidence_facts"] == [{"text": "사실", "article_ids": [top["articles"][0]["id"]]}]  # unknown ids dropped
+    assert top["evidence_facts"] == [{"text": "사실", "article_ids": [top["articles"][0]["id"]],  # unknown ids dropped
+                                      "quote": top["articles"][0]["title"], "verified": True}]
     assert top["key_facts"] == ["사실"] and top["implication"] == "조달 계획 점검 필요"
     assert out["negative_alerts"] == ["topic-1"]  # important and negative
 
@@ -204,3 +206,75 @@ def test_without_a_news_database_the_tool_answers_with_an_error(monkeypatch):
     monkeypatch.setattr(tool_module, "_llm", lambda: None)
     out = tool.invoke({"query": "뉴로엣지", "days": 30})  # no news database configured in this test
     assert out["topics"] == [] and "설정되지 않았습니다" in out["error"]
+
+
+# ── Trust: facts checked against the articles, confirmed vs single-source stories ──
+
+def _event_llm(facts_of):
+    """A model whose event answer gives each topic the facts facts_of(topic) returns."""
+    base = fake_llm()
+
+    def llm(system, user):
+        if "\n\n기사:\n" in user:
+            return base(system, user)
+        topics = json.loads(user.split("사건별 기사:\n", 1)[1])
+        return json.dumps({"topics": [{"id": t["id"], "summary": "요약", "impact": "neutral", "importance": "medium",
+                                       "key_facts": facts_of(t), "implication": ""} for t in topics],
+                           "trend": "", "so_what": ""}, ensure_ascii=False)
+
+    return llm
+
+
+def test_a_fact_whose_quote_is_not_in_the_article_is_dropped():
+    def facts(t):
+        first = t["articles"][0]
+        return [{"text": "공급 부족이 이어진다", "article_ids": [first["id"]], "quote": first["title"]},
+                {"text": "가격이 두 배가 된다", "article_ids": [first["id"]], "quote": "HBM 가격이 내년 두 배로 오른다"},  # not in it
+                {"text": "근거 구절 없음", "article_ids": [first["id"]]}]                                     # no quote
+
+    top = run(llm=_event_llm(facts))["topics"][0]
+    assert [f["text"] for f in top["evidence_facts"]] == ["공급 부족이 이어진다"]
+    assert top["verification"]["unverified_facts"] == 2 and top["verification"]["verified_facts"] == 1
+
+
+def test_when_no_fact_checks_out_the_articles_own_sentences_stand():
+    top = run(llm=_event_llm(lambda t: [{"text": "지어낸 사실", "article_ids": [t["articles"][0]["id"]],
+                                         "quote": "기사 어디에도 없는 문장입니다"}]))["topics"][0]
+    assert "지어낸 사실" not in top["key_facts"] and top["evidence_facts"]
+    assert top["verification"]["unverified_facts"] == 1
+
+
+def test_a_quote_cited_to_the_wrong_article_is_credited_to_the_one_that_has_it():
+    def facts(t):
+        if len(t["articles"]) < 2:
+            return []
+        a, b = t["articles"][0], t["articles"][1]
+        return [{"text": "공급 부족", "article_ids": [a["id"]], "quote": b["title"]}]
+
+    top = run(llm=_event_llm(facts))["topics"][0]
+    assert top["evidence_facts"][0]["article_ids"] == [top["articles"][1]["id"]]
+
+
+def test_quote_check_ignores_spacing_and_punctuation_but_not_words():
+    from app.library.workflows.news.analysis import verify_quote
+
+    arts = [{"id": "x", "title": "알파모바일, 뉴로엣지와 공급계약 중단", "text": "뉴로엣지 매출의 46%를 차지한다."}]
+    assert verify_quote("알파모바일 뉴로엣지와  공급계약 중단", arts) == ["x"]
+    assert verify_quote("매출의 46%를 차지한다", arts) == ["x"]
+    assert verify_quote("매출의 64%를 차지한다", arts) == []  # a changed number is not the article's
+    assert verify_quote("매출", arts) == []                     # too short to prove anything
+
+
+def test_one_outlet_is_a_single_source_story_two_independent_outlets_confirm_it():
+    out = run()
+    by_count = {t["independent_outlet_count"]: t["verification"] for t in out["topics"]}
+    assert by_count[2]["status"] == "confirmed" and by_count[2]["label"] == "확인됨 (독립 보도 2곳)"
+    assert by_count[1]["status"] == "single_source" and by_count[1]["label"] == "단독 보도"
+
+
+def test_a_wire_story_run_by_two_outlets_is_still_one_source():
+    body = "(서울=연합뉴스) 가온반도체가 새 공장 착공을 발표했다. 투자 규모는 2조 원이다. " * 8
+    arts = [Article("w1", "가온반도체 신공장 착공", "", "https://w.example/1", "가상일보", "2026-11-09", content_level="full", body=body),
+            Article("w2", "가온반도체, 신공장 착공", "", "https://w.example/2", "모의경제", "2026-11-09", content_level="full", body=body)]
+    top = run("가온반도체", arts)["topics"][0]
+    assert top["outlet_count"] == 2 and top["verification"]["status"] == "single_source"
