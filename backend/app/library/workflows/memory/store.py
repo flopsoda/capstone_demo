@@ -5,7 +5,7 @@ two searches: by meaning (pgvector cosine over one model's vectors) and by words
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -114,3 +114,104 @@ class MemoryStore:
                     WHERE t.user_key = %(user)s AND word_similarity(%(q)s, c.text) >= %(floor)s
                     ORDER BY similarity DESC, t.created_at DESC LIMIT %(limit)s""",
                 {"q": query, "user": user_key, "floor": floor, "limit": limit}))
+
+    # ── user standing instructions & preferences (Tier 1) ────────────────────
+
+    def turn_id_for_run(self, run_id: str) -> int | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT id FROM mem_turns WHERE run_id = %s", (run_id,)).fetchone()
+            return int(row["id"]) if row else None
+
+    def active_preferences(self, user_key: str, *, limit: int = 12) -> list[dict[str, Any]]:
+        """Currently active standing instructions / preferences for one user, oldest updated first."""
+        with self.connect() as conn:
+            rows = list(conn.execute(
+                """SELECT id, category, topic, content, source_turn_id, created_at, updated_at
+                   FROM mem_preferences
+                   WHERE user_key = %s AND status = 'active'
+                   ORDER BY updated_at DESC, id DESC LIMIT %s""",
+                (user_key, limit),
+            ))
+        rows.reverse()
+        return rows
+
+    def apply_preference_actions(
+        self,
+        user_key: str,
+        actions: Sequence[Any],
+        *,
+        source_turn_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Applies extracted upsert / revoke actions for one user in a single transaction."""
+        if not actions:
+            return []
+        applied: list[dict[str, Any]] = []
+        with self.connect() as conn:
+            for act in actions:
+                topic = act.topic.strip()
+                if not topic:
+                    continue
+                if act.action == "revoke":
+                    if act.replaces_id is not None:
+                        rows = conn.execute(
+                            """UPDATE mem_preferences SET status = 'revoked', updated_at = now()
+                               WHERE id = %s AND user_key = %s AND status = 'active'
+                               RETURNING id, topic""",
+                            (act.replaces_id, user_key),
+                        ).fetchall()
+                    else:
+                        rows = conn.execute(
+                            """UPDATE mem_preferences SET status = 'revoked', updated_at = now()
+                               WHERE user_key = %s AND lower(trim(topic)) = lower(%s) AND status = 'active'
+                               RETURNING id, topic""",
+                            (user_key, topic),
+                        ).fetchall()
+                    for r in rows:
+                        applied.append({"action": "revoked", "id": r["id"], "topic": r["topic"]})
+                    continue
+
+                content = act.content.strip()
+                if not content:
+                    continue
+                # Skip duplicate active rule with identical topic & content
+                dup = conn.execute(
+                    """SELECT id FROM mem_preferences
+                       WHERE user_key = %s AND status = 'active'
+                         AND lower(trim(topic)) = lower(%s) AND trim(content) = %s
+                       LIMIT 1""",
+                    (user_key, topic, content),
+                ).fetchone()
+                if dup is not None:
+                    continue
+                new_id = conn.execute(
+                    """INSERT INTO mem_preferences (user_key, category, topic, content, status, source_turn_id)
+                       VALUES (%s, %s, %s, %s, 'active', %s) RETURNING id""",
+                    (user_key, act.category, topic, content, source_turn_id),
+                ).fetchone()["id"]
+                superseded_ids: list[int] = []
+                if act.replaces_id is not None and act.replaces_id != new_id:
+                    r = conn.execute(
+                        """UPDATE mem_preferences
+                           SET status = 'superseded', superseded_by_id = %s, updated_at = now()
+                           WHERE id = %s AND user_key = %s AND status = 'active' RETURNING id""",
+                        (new_id, act.replaces_id, user_key),
+                    ).fetchone()
+                    if r:
+                        superseded_ids.append(int(r["id"]))
+                same_topic = conn.execute(
+                    """UPDATE mem_preferences
+                       SET status = 'superseded', superseded_by_id = %s, updated_at = now()
+                       WHERE user_key = %s AND status = 'active' AND id <> %s
+                         AND lower(trim(topic)) = lower(%s)
+                       RETURNING id""",
+                    (new_id, user_key, new_id, topic),
+                ).fetchall()
+                superseded_ids.extend(int(r["id"]) for r in same_topic)
+                applied.append({
+                    "action": "superseded" if superseded_ids else "added",
+                    "id": int(new_id),
+                    "topic": topic,
+                    "content": content,
+                    "replaced": superseded_ids,
+                })
+        return applied

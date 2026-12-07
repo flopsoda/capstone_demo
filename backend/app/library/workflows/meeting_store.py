@@ -169,6 +169,12 @@ class MeetingStore:
                 # does not need it once the init script has.
                 if not conn.execute("SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm'").fetchone():
                     conn.execute("CREATE EXTENSION pg_trgm WITH SCHEMA public")
+                if not conn.execute("SELECT 1 FROM pg_extension WHERE extname = 'vector'").fetchone():
+                    try:
+                        with conn.transaction():
+                            conn.execute("CREATE EXTENSION vector WITH SCHEMA public")
+                    except psycopg.Error as e:
+                        raise StoreUnavailable(f"회의 저장소에 pgvector 확장이 없습니다: {e}") from e
                 if not conn.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (self.schema,)).fetchone():
                     conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema)))
                 if conn.execute("SELECT to_regclass(%s) AS t", (f"{self.schema}.meetings",)).fetchone()["t"] is None:
