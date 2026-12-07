@@ -1,14 +1,17 @@
 """SuperAgentMemory — a Super Agent's 2-tier long-term memory of its direct conversations (runtime.memory.ConversationMemory).
 
     Tier 1 (Standing preferences / instructions, mem_preferences):
-        Extracted after a direct run (extractor.py) and updated/revoked cleanly when the user changes a rule.
+        Kept only when the user asks for it: the Super Agent calls the manage_user_preferences Tool (manage()),
+        which stores the user's own words from this request (a rule the request does not contain is refused, so
+        neither the model's paraphrase nor a reply ends up as a rule), and lists, replaces and revokes them by id.
         Always injected on direct recall regardless of topic overlap so standing rules are never missed.
 
     Tier 2 (Episodic turns, mem_turns · mem_chunks · mem_embeddings):
         Each direct exchange (current request, answer, handoffs) kept once per run_id, split into chunks and
-        embedded. Recalled by meaning (pgvector) + words (pg_trgm), fused by RRF with recency decay, with
-        context expansion for short or deictic requests ("그 회사", "아까", ...). Exchanges already carried
-        in the gateway's [이전 대화] are skipped.
+        embedded. Recalled by meaning (pgvector) + words (pg_trgm), fused by RRF with a third, lighter ranked list
+        by recency (newer first among the candidates: it orders exchanges of near-equal relevance, never a weak
+        new one over a strong old one), with context expansion for short or deictic requests ("그 회사",
+        "아까", ...). Exchanges already carried in the gateway's [이전 대화] are skipped.
 
 Whose memory: the principal's email (the gateway signs it). A run without one is not remembered, except for a
 local demo that names a user (MEMORY_ANONYMOUS_USER). A2A runs are neither recalled nor remembered.
@@ -18,10 +21,10 @@ MEMORY_ENABLED=0 turns the memory off.
 from __future__ import annotations
 
 import logging
-import math
 import os
 import re
-from datetime import datetime, timezone
+from contextvars import ContextVar
+from datetime import datetime
 from typing import Any
 
 from ....runtime.events import RunContext
@@ -30,8 +33,7 @@ from ..meeting_store import KST
 from ..news.embed import EmbedUnavailable
 from ..news.store import squeeze
 from .embedding import MemoryEmbedder, memory_embedder
-from .extractor import PreferenceExtractor, preference_extractor
-from .store import MemoryStore
+from .store import CATEGORIES, MemoryStore, PreferenceAction
 
 log = logging.getLogger("agents")
 
@@ -44,13 +46,24 @@ PROMPT_CHARS = 400       # answer characters of a recalled exchange in the promp
 SHORT_REQUEST = 15       # a request this short ("그거 다시") is searched with the user's previous line too
 # Measured with text-embedding-3-small on Korean exchanges:
 #   same matter 0.40–0.66, standing instruction against a new request 0.33–0.39, unrelated 0.10–0.32.
-# When Tier-1 preference extraction is off, the floor stays at 0.30 so standing instructions can still surface;
-# when Tier-1 handles standing instructions separately, the episodic floor rises to 0.36 to cut unrelated noise.
+# A user without stored rules keeps the floor at 0.30 so the standing instructions said in past exchanges still
+# surface; a user whose rules are in Tier 1 gets 0.36 for the episodic search, which cuts unrelated noise.
 DEFAULT_MIN_SIMILARITY = 0.30
 DEFAULT_EPISODIC_SIMILARITY = 0.36
-DEFAULT_RECENCY_DAYS = 30.0  # gentle recency decay scale for episodic RRF (0 disables decay)
+# Weight of the recency list in the RRF (meaning and words weigh 1 each). The newest of 12 candidates gains at most
+# 0.25 × (1/61 − 1/72) ≈ 0.0006 over the oldest, about two ranks of one list near the top (1/61 − 1/63 ≈ 0.0005):
+# it reorders exchanges of near-equal relevance, never the 12th match over the best one. 0 turns it off.
+DEFAULT_RECENCY_WEIGHT = 0.25
 WORD_FLOOR = 0.30        # pg_trgm word_similarity floor of a word hit
 RRF_K = 60
+# Similarities this close are one rank in the RRF: the measured spread of one matter is 0.40–0.66, so a difference
+# under 0.02 says nothing about relevance, and the order inside it (the database's) would otherwise outweigh recency.
+TIE_SIMILARITY = 0.02
+RULE_MIN_CHARS = 4       # a stored rule shorter than this (spacing and punctuation aside) says nothing
+
+# The current request of the direct run (its [현재 요청] part), set by recall(): manage() checks a rule against it.
+_REQUEST: ContextVar[str | None] = ContextVar("memory_current_request", default=None)
+_RULE_NOISE = re.compile(r"[\s\"'“”‘’`「」『』·…,.!?()\[\]~\-:;]")
 
 # Korean deictic / anaphoric cues that rely on the immediately preceding turns even when len >= 15.
 _DEICTIC_RE = re.compile(
@@ -68,9 +81,10 @@ GUIDE = (
 )
 
 PREFERENCES_GUIDE = (
-    "[사용자 지시 · 선호] 이 사용자가 이전 대화에서 지정한 상시 지시와 선호다 (변경 · 철회가 반영된 최신 상태).\n"
+    "[사용자 지시 · 선호] 이 사용자가 저장해 둔 상시 지시와 선호다 (manage_user_preferences로 저장 · 변경 · 취소된 최신 상태, # 뒤는 id).\n"
     "- 현재 요청에 특별히 반대되는 지시가 없는 한 항상 따른다.\n"
-    "- 위임 · A2A 요청 시 받는 에이전트는 이 목록을 보지 못하므로, 이번 업무에 해당하는 관점 · 형식 · 조건을 요청 문장에 직접 적어 전달한다."
+    "- 위임 · A2A 요청 시 받는 에이전트는 이 목록을 보지 못하므로, 이번 업무에 해당하는 관점 · 형식 · 조건을 요청 문장에 직접 적어 전달한다.\n"
+    "- 사용자가 바꾸거나 취소하라고 하면 manage_user_preferences로 그 id를 바꾸거나 취소한다."
 )
 
 
@@ -88,22 +102,25 @@ def min_similarity(*, episodic_only: bool = False) -> float:
     return DEFAULT_EPISODIC_SIMILARITY if episodic_only else DEFAULT_MIN_SIMILARITY
 
 
-def recency_days() -> float:
-    raw = os.environ.get("MEMORY_RECENCY_DAYS", "").strip()
+def recency_weight() -> float:
+    """MEMORY_RECENCY_WEIGHT: the recency list's weight in the RRF (default DEFAULT_RECENCY_WEIGHT, 0 = off)."""
+    raw = os.environ.get("MEMORY_RECENCY_WEIGHT", "").strip()
     if not raw:
-        return DEFAULT_RECENCY_DAYS
+        return DEFAULT_RECENCY_WEIGHT
     try:
         return max(0.0, float(raw))
     except ValueError:
-        return DEFAULT_RECENCY_DAYS
+        return DEFAULT_RECENCY_WEIGHT
 
 
-def recency_weight(created_at: datetime, now: datetime, scale_days: float) -> float:
-    """Gentle decay in [0.5, 1.0]: brand-new = 1.0, decays smoothly with age while never zeroing old hits."""
-    if scale_days <= 0:
-        return 1.0
-    age_days = max(0.0, (now - created_at).total_seconds() / 86400.0)
-    return 0.5 + 0.5 * math.exp(-age_days / scale_days)
+def _rule_text(text: str) -> str:
+    return _RULE_NOISE.sub("", text or "").lower()
+
+
+def said_by_user(content: str, request: str) -> bool:
+    """Whether `content` is the user's own words from `request` (spacing, quotes and punctuation aside)."""
+    rule = _rule_text(content)
+    return len(rule) >= RULE_MIN_CHARS and rule in _rule_text(request)
 
 
 def split_request(request: str) -> tuple[str, str]:
@@ -145,21 +162,12 @@ def _clip(text: str, limit: int) -> str:
 
 
 class SuperAgentMemory:
-    def __init__(
-        self,
-        store: MemoryStore,
-        embedder: MemoryEmbedder | None = None,
-        extractor: PreferenceExtractor | None = None,
-    ):
+    def __init__(self, store: MemoryStore, embedder: MemoryEmbedder | None = None):
         self.store = store
         self._embedder = embedder    # None: the configured provider, read when used
-        self._extractor = extractor  # None: the configured extractor, read when used
 
     def embedder(self) -> MemoryEmbedder | None:
         return self._embedder if self._embedder is not None else memory_embedder()
-
-    def extractor(self) -> PreferenceExtractor | None:
-        return self._extractor if self._extractor is not None else preference_extractor()
 
     def user_key(self, run: RunContext) -> str | None:
         if run.principal is not None:
@@ -191,39 +199,31 @@ class SuperAgentMemory:
             except EmbedUnavailable as e:  # kept without a vector: found by words until memory.reembed adds one
                 log.warning("conversation memory: not embedded (%s)", e)
 
-        extractor = self.extractor()
-        if extractor is not None:
-            try:
-                existing = self.store.active_preferences(user, limit=MAX_PREFERENCES)
-                actions = extractor.extract(current, response, existing)
-                if actions:
-                    turn_id = self.store.turn_id_for_run(run.run_id)
-                    self.store.apply_preference_actions(user, actions, source_turn_id=turn_id)
-            except Exception as e:  # extraction failure never loses the saved episodic turn
-                log.warning("conversation memory: preference extraction skipped (%s)", e)
-
     # ── recall ───────────────────────────────────────────────────────────────
 
     def recall(self, run: RunContext, request: str, *, now: datetime | None = None) -> Recall:
         user = self.user_key(run) or ""
         history, current = split_request(request)
+        _REQUEST.set(current)  # what manage_user_preferences may store in this run: the user's own words only
         query = expand_query(history, current)
-        now = now or datetime.now(timezone.utc)
-        scale_days = recency_days()
-        has_tier1 = self.extractor() is not None
-        floor = min_similarity(episodic_only=has_tier1)
+        active_prefs = self.store.active_preferences(user, limit=MAX_PREFERENCES)
+        # Tier 1 carries this user's standing rules: the episodic search may then be stricter (see DEFAULT_*).
+        floor = min_similarity(episodic_only=bool(active_prefs))
 
         search: dict[str, Any] = {"mode": "keyword"}
         ranked: dict[int, dict[str, Any]] = {}
 
         def add(rows: list[dict[str, Any]], how: str) -> None:
-            seen = set()
+            seen, rank, last = set(), 0, None
             for row in rows:
                 if row["turn_id"] in seen:
                     continue
                 seen.add(row["turn_id"])
+                sim = float(row["similarity"])
+                if last is None or last - sim > TIE_SIMILARITY:  # a tie shares its first member's rank (1, 2, 2, 4)
+                    rank, last = len(seen), sim
                 hit = ranked.setdefault(row["turn_id"], {**row, "score": 0.0, "matched_by": [], "similarity": None})
-                hit["score"] += 1 / (RRF_K + len(seen))
+                hit["score"] += 1 / (RRF_K + rank)
                 hit["matched_by"].append(how)
                 if how == "meaning":
                     hit["similarity"] = round(float(row["similarity"]), 3)
@@ -253,8 +253,10 @@ class SuperAgentMemory:
                 search = {"mode": "keyword", "error": str(e)}
         add(fresh(self.store.by_words(user, query, limit=CANDIDATES, floor=WORD_FLOOR)), "keyword")
 
-        for hit in ranked.values():
-            hit["score"] *= recency_weight(hit["created_at"], now, scale_days)
+        weight = recency_weight()
+        if weight:  # a third ranked list, newest first among the candidates the two searches found
+            for n, hit in enumerate(sorted(ranked.values(), key=lambda h: h["created_at"], reverse=True), 1):
+                hit["score"] += weight / (RRF_K + n)
 
         top = sorted(ranked.values(), key=lambda h: (-h["score"], -h["created_at"].timestamp()))[:MAX_TURNS]
         top.sort(key=lambda h: h["created_at"])
@@ -268,14 +270,7 @@ class SuperAgentMemory:
             "matched_by": h["matched_by"],
         } for h in top]
 
-        active_prefs = self.store.active_preferences(user, limit=MAX_PREFERENCES)
-        preferences = [{
-            "id": p["id"],
-            "category": p["category"],
-            "topic": p["topic"],
-            "content": p["content"],
-            "updated_at": p["updated_at"].astimezone(KST).strftime("%Y-%m-%d %H:%M"),
-        } for p in active_prefs]
+        preferences = [_preference_out(p) for p in active_prefs]
 
         sections: list[str] = []
         if memories:
@@ -288,8 +283,8 @@ class SuperAgentMemory:
             sections.append("\n".join(lines))
         if preferences:
             lines = [PREFERENCES_GUIDE]
-            for n, p in enumerate(preferences, 1):
-                lines.append(f"{n}) [{p['topic']}] {p['content']}")
+            for p in preferences:
+                lines.append(f"#{p['id']} [{p['topic']}] {p['content']}")
             sections.append("\n".join(lines))
 
         context = "\n\n".join(sections)
@@ -300,3 +295,50 @@ class SuperAgentMemory:
             "preferences": preferences,
             "skipped_recent": len(skipped),
         })
+
+    # ── standing instructions & preferences, at the user's request (manage_user_preferences) ─────────────────
+
+    ACTIONS = ("list", "add", "revoke")
+
+    def manage(self, run: RunContext | None, action: str, *, topic: str | None = None, content: str | None = None,
+               category: str = "instruction", replaces_id: int | None = None,
+               preference_id: int | None = None) -> dict[str, Any]:
+        """The run's user's standing rules: list, add (the user's own words from this request; a rule of the same
+        topic, or `replaces_id`, is replaced) or revoke one by id. Whose rules: the run's principal, never an
+        argument. Not over A2A, not for an unknown user."""
+        if action not in self.ACTIONS:
+            return {"error": f"action은 {', '.join(self.ACTIONS)} 중 하나입니다."}
+        if run is None or not self.applies(run):
+            return {"error": "이 요청 경로에서는 사용자 지시를 저장하거나 바꿀 수 없습니다 (로그인한 사용자와의 직접 대화에서만)."}
+        user = self.user_key(run) or ""
+        if action == "add":
+            topic, content = " ".join((topic or "").split())[:80], " ".join((content or "").split())[:300]
+            if not topic or not content:
+                return {"error": "topic(짧은 분류명)과 content(사용자가 한 말)가 필요합니다."}
+            request = _REQUEST.get()
+            if not request or not said_by_user(content, request):
+                return {"error": "content에는 사용자가 이번 요청에서 직접 한 말을 그대로 옮겨야 합니다. "
+                                 "설명을 덧붙이거나 바꿔 쓴 문장, 사용자가 말하지 않은 지시는 저장하지 않습니다.",
+                        "preferences": self.preferences(user)}
+            applied = self.store.apply_preference_actions(user, [PreferenceAction(
+                "upsert", category if category in CATEGORIES else "instruction", topic, content, replaces_id)])
+            out: dict[str, Any] = {"saved": applied[0] if applied else None}
+            if not applied:
+                out["note"] = "같은 지시가 이미 저장되어 있습니다."
+            return out | {"preferences": self.preferences(user)}
+        if action == "revoke":
+            if preference_id is None:
+                return {"error": "취소할 지시의 id(preference_id)가 필요합니다. 먼저 list로 확인합니다.", "preferences": self.preferences(user)}
+            gone = self.store.revoke_preference(user, int(preference_id))
+            if gone is None:
+                return {"error": f"#{preference_id}는 이 사용자의 저장된 지시가 아닙니다.", "preferences": self.preferences(user)}
+            return {"revoked": dict(gone), "preferences": self.preferences(user)}
+        return {"preferences": self.preferences(user)}
+
+    def preferences(self, user: str) -> list[dict[str, Any]]:
+        return [_preference_out(p) for p in self.store.active_preferences(user, limit=MAX_PREFERENCES)]
+
+
+def _preference_out(p: dict[str, Any]) -> dict[str, Any]:
+    return {"id": p["id"], "category": p["category"], "topic": p["topic"], "content": p["content"],
+            "updated_at": p["updated_at"].astimezone(KST).strftime("%Y-%m-%d %H:%M")}

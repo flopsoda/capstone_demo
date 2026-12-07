@@ -17,8 +17,10 @@ from ...library.skills.meeting_follow_up import MEETING_FOLLOW_UP
 from ...library.skills.meeting_minutes_writing import MEETING_MINUTES_WRITING
 from ...library.skills.mna_feasibility_review import MNA_FEASIBILITY_REVIEW
 from ...library.skills.specialist_delegation import SPECIALIST_DELEGATION
+from ...library.skills.user_preferences import USER_PREFERENCES
 from ...runtime.capabilities import Capability, Registry
 from .skills.subsidiary_review import SUBSIDIARY_REVIEW
+from .tools.manage_user_preferences import manage_user_preferences
 from .tools.delegate_to_advisory_agent import delegate_to_advisory_agent
 from .tools.delegate_to_meeting_agent import delegate_to_meeting_agent
 from .tools.delegate_to_news_agent import delegate_to_news_agent
@@ -49,6 +51,8 @@ CAPABILITIES: tuple[Capability, ...] = (
     # Group Super
     Capability(SUBSIDIARY_REVIEW, frozenset({GROUP_SUPER})),
     Capability(SPECIALIST_DELEGATION, frozenset({GROUP_SUPER})),
+    Capability(USER_PREFERENCES, frozenset({GROUP_SUPER})),
+    Capability(manage_user_preferences, frozenset({GROUP_SUPER})),
     Capability(request_k_electronics_review, frozenset({GROUP_SUPER})),
     Capability(delegate_to_meeting_agent, frozenset({GROUP_SUPER})),
     Capability(delegate_to_news_agent, frozenset({GROUP_SUPER})),

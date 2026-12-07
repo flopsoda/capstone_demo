@@ -3,10 +3,16 @@
   2) Hybrid Semantic + Keyword Meeting Context Retrieval (pgvector + RRF)
 
 Runs exclusively against disposable schemas inside MEETINGS_TEST_DATABASE_URL (never touches production schemas
-or systems/*/data/). Uses the real configured embedding provider (OpenAI / Ollama) from backend/.env.
+or systems/*/data/). Uses the real configured embedding providers from backend/.env: MEMORY_EMBED_* for the memory,
+MEETING_EMBED_PROVIDER (set it: none is the default) and MEETING_EMBED_* for the meetings.
+
+A synthetic demonstration, not a measurement of production: the history, the meetings and the queries are written
+here, and "기존" is the same code with the improvements switched off. The standing instructions are written the way
+the Super Agent writes them — manage_user_preferences calls with the user's own words — simulated here (no model
+decides when to call it).
 
 Usage:
-    cd backend && .venv/bin/python scripts/eval_improvements.py [--extractor llm|rule]
+    cd backend && .venv/bin/python scripts/eval_improvements.py [--json]
 """
 
 from __future__ import annotations
@@ -28,11 +34,10 @@ sys.path.insert(0, str(ROOT))
 load_dotenv(ROOT / ".env")
 
 from app.library.workflows.meeting_context_retrieval import retrieve_meeting_context
-from app.library.workflows.meeting_embeddings import meeting_embedder
+from app.library.workflows.meeting_embeddings import embed_pending, meeting_embedder
 from app.library.workflows.meeting_minutes import save_minutes
 from app.library.workflows.meeting_store import MeetingStore, Viewer
 from app.library.workflows.memory.embedding import memory_embedder
-from app.library.workflows.memory.extractor import LLMPreferenceExtractor, RuleBasedPreferenceExtractor
 from app.library.workflows.memory.memory import SuperAgentMemory
 from app.library.workflows.memory.store import MemoryStore
 from app.runtime.events import new_run
@@ -63,16 +68,25 @@ def _run(email: str = "ceo@example.com"):
 # ---------------------------------------------------------------------------
 
 
-def eval_conversational_memory(dsn: str, extractor_mode: str) -> dict[str, Any]:
+# The standing instructions of the history, as the Super Agent stores them (the user's own words, by the Tool).
+TOOL_CALLS = {
+    "앞으로 보고는 CFO 관점으로 작성해 줘": ("add", "instruction", "보고 관점", "보고는 CFO 관점으로 작성해 줘"),
+    "앞으로 항상 3줄 요약으로 간결하게 보고해 줘": ("add", "instruction", "응답 형식", "항상 3줄 요약으로 간결하게 보고해 줘"),
+    "뉴로엣지 인수 가격 상한은 2.3조 원으로 기억해 둬": ("add", "context", "뉴로엣지 인수 가격 상한", "뉴로엣지 인수 가격 상한은 2.3조 원으로 기억해 둬"),
+    "이제 보고는 CTO 관점으로 바꿔서 작성해 줘": ("add", "instruction", "보고 관점", "보고는 CTO 관점으로 바꿔서 작성해 줘"),
+    "응답 형식 규칙은 취소해 줘. 이제 기본으로 돌려줘": ("revoke", None, "응답 형식", None),
+}
+
+
+def eval_conversational_memory(dsn: str) -> dict[str, Any]:
     embedder = memory_embedder()
     if embedder is None:
         raise SystemExit("No embedding model configured (MEMORY_EMBED_PROVIDER / MEMORY_EMBED_API_KEY).")
 
     base_store = MeetingStore("eval_mem_base", dsn=dsn)
     new_store = MeetingStore("eval_mem_new", dsn=dsn)
-    base_mem = SuperAgentMemory(MemoryStore(base_store), embedder=embedder, extractor=None)
-    extractor = LLMPreferenceExtractor() if extractor_mode == "llm" else RuleBasedPreferenceExtractor()
-    new_mem = SuperAgentMemory(MemoryStore(new_store), embedder=embedder, extractor=extractor)
+    base_mem = SuperAgentMemory(MemoryStore(base_store), embedder=embedder)
+    new_mem = SuperAgentMemory(MemoryStore(new_store), embedder=embedder)
 
     # Seed realistic multi-session history (with controlled timestamps for recency tests)
     now = datetime.now(timezone.utc)
@@ -91,12 +105,17 @@ def eval_conversational_memory(dsn: str, extractor_mode: str) -> dict[str, Any]:
     ]
 
     def seed(mem: SuperAgentMemory, meeting_store: MeetingStore, *, is_baseline: bool) -> None:
-        if is_baseline:
-            os.environ["MEMORY_EXTRACT_PREFERENCES"] = "off"
-        else:
-            os.environ["MEMORY_EXTRACT_PREFERENCES"] = extractor_mode
         for days_ago, user_text, response in history_turns:
             r = _run()
+            call = None if is_baseline else TOOL_CALLS.get(user_text)
+            if call:
+                mem.recall(r, user_text)  # the run's request: what the Tool may store
+                action, category, topic, content = call
+                if action == "add":
+                    mem.manage(r, "add", topic=topic, content=content, category=category)
+                else:
+                    target = next(p["id"] for p in mem.manage(r, "list")["preferences"] if p["topic"] == topic)
+                    mem.manage(r, "revoke", preference_id=target)
             mem.remember(r, user_text, response, [])
             with meeting_store.connect() as conn:
                 conn.execute(
@@ -109,9 +128,8 @@ def eval_conversational_memory(dsn: str, extractor_mode: str) -> dict[str, Any]:
 
     # Helper to run baseline with old settings (floor=0.30, recency=0, old short-only expansion)
     def recall_baseline(req: str):
-        os.environ["MEMORY_EXTRACT_PREFERENCES"] = "off"
         os.environ["MEMORY_MIN_SIMILARITY"] = "0.30"
-        os.environ["MEMORY_RECENCY_DAYS"] = "0"
+        os.environ["MEMORY_RECENCY_WEIGHT"] = "0"
         # Simulate pre-improvement expansion (only when len(current) < 15)
         from app.library.workflows.memory import memory as mem_mod
         orig_expand = mem_mod.expand_query
@@ -130,9 +148,8 @@ def eval_conversational_memory(dsn: str, extractor_mode: str) -> dict[str, Any]:
             mem_mod.expand_query = orig_expand
 
     def recall_improved(req: str):
-        os.environ["MEMORY_EXTRACT_PREFERENCES"] = extractor_mode
-        os.environ.pop("MEMORY_MIN_SIMILARITY", None)  # uses DEFAULT_EPISODIC_SIMILARITY (0.36)
-        os.environ["MEMORY_RECENCY_DAYS"] = "30"
+        os.environ.pop("MEMORY_MIN_SIMILARITY", None)  # 0.36 for a user with stored rules (DEFAULT_EPISODIC_SIMILARITY)
+        os.environ.pop("MEMORY_RECENCY_WEIGHT", None)  # the default recency list weight
         return new_mem.recall(_run(), req, now=now)
 
     results = {"baseline": {}, "improved": {}, "details": []}
@@ -218,7 +235,7 @@ def eval_conversational_memory(dsn: str, extractor_mode: str) -> dict[str, Any]:
         "episodic_noise_rate": (d_new_noise, len(cat_d)),
     }
     results["embedder"] = embedder.name
-    results["extractor"] = extractor_mode
+    results["preference_writes"] = "manage_user_preferences (simulated calls, the user's own words)"
     results["active_preferences_after_seed"] = new_mem.store.active_preferences("ceo@example.com")
     return results
 
@@ -354,8 +371,9 @@ def eval_meeting_retrieval(dsn: str) -> dict[str, Any]:
         ("D. 권한 격리", "외부 해킹 취약점 점검 및 관리자 계정 다중인증", [], None, staff_viewer),
     ]
 
-    # Warm up embeddings once
-    retrieve_meeting_context("워밍업", [], store=store, viewer=exec_viewer, embedder=embedder, today=date(2026, 10, 25))
+    # The background pass embeds the finalized meetings (a search embeds only its query)
+    while embed_pending(store, embedder).get("pending"):
+        pass
 
     stats = {
         "keyword": {"kw_hits": 0, "kw_total": 0, "para_hits": 0, "para_total": 0, "mrr_sum": 0.0, "mrr_n": 0, "fp": 0, "fp_total": 0, "acl_leaks": 0},
@@ -405,8 +423,6 @@ def _pct(num: int, den: int) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--extractor", choices=("llm", "rule"), default="rule",
-                        help="Preference extractor for Experiment 1 (default: rule; use llm to test live chat model)")
     parser.add_argument("--json", action="store_true", help="Print raw JSON summary as well")
     args = parser.parse_args()
 
@@ -415,12 +431,13 @@ def main() -> None:
         raise SystemExit("MEETINGS_TEST_DATABASE_URL is not set.")
 
     _reset_schemas(dsn)
-    mem = eval_conversational_memory(dsn, args.extractor)
+    mem = eval_conversational_memory(dsn)
     mtg = eval_meeting_retrieval(dsn)
     _reset_schemas(dsn)
 
     print(f"# 개선 전후 정량 평가 결과\n")
-    print(f"- 임베딩 모델: `{mem['embedder']}` · 선호 추출기: `{mem['extractor']}`\n")
+    print(f"- 임베딩 모델: `{mem['embedder']}` · 상시 지시 저장: `{mem['preference_writes']}`")
+    print("- 합성 데이터 시연: 대화 기록 · 회의록 · 질의는 이 스크립트가 만든 것이고, '기존'은 개선 기능을 끈 같은 코드다. 운영 측정이 아니다.\n")
 
     print("## 1. 대화 기억(Conversational Memory) 개선 비교\n")
     print("| 평가 항목 | 기존 (Raw-turn RRF) | 개선 (2-Tier + Recency + 지시어 보강) |")

@@ -26,7 +26,6 @@ from psycopg.types.json import Jsonb
 
 from .attendance import apply_checkins, attendance_view, link_session, recall
 from .compliance import apply_reviews, flags_of, open_flag_count, scan_minutes, scan_transcript
-from .meeting_embeddings import try_embed_meeting
 from .meeting_store import (
     DEFAULT_MEETING_TIME,
     KST,
@@ -550,9 +549,6 @@ def save_minutes(
         carried = recall(conn, mid, viewer)
         transcripts = [r["source_ref"] for r in conn.execute(
             "SELECT source_ref FROM transcripts WHERE meeting_id = %s AND source_ref IS NOT NULL ORDER BY id", (mid,))]
-
-    if finalized or was == "final":
-        try_embed_meeting(store, mid)
 
     return {
         "saved": True,

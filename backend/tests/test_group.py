@@ -62,6 +62,8 @@ def test_group_registry_content():
     assert table == {
         "subsidiary_review": ("skill", {"group_super"}),
         "specialist_delegation": ("skill", {"group_super"}),
+        "user_preferences": ("skill", {"group_super"}),
+        "manage_user_preferences": ("tool", {"group_super"}),
         "request_k_electronics_review": ("tool", {"group_super"}),
         "delegate_to_meeting_agent": ("tool", {"group_super"}),
         "delegate_to_news_agent": ("tool", {"group_super"}),
@@ -107,7 +109,8 @@ def test_group_agents_bind_their_registry_subset():
         for skill in group_registry.skills_for(agent.AGENT_ID):
             assert skill.instructions.strip() in agent.SYSTEM_PROMPT
     assert [t.name for t in group_super.TOOLS] == [
-        "request_k_electronics_review", "delegate_to_meeting_agent", "delegate_to_news_agent", "delegate_to_advisory_agent",
+        "manage_user_preferences", "request_k_electronics_review", "delegate_to_meeting_agent", "delegate_to_news_agent",
+        "delegate_to_advisory_agent",
     ]
     known = {group_super.AGENT_ID, meeting.AGENT_ID, news.AGENT_ID, advisory.AGENT_ID}
     assert all(c.allowed_agents <= known for c in group_registry.CAPABILITIES)

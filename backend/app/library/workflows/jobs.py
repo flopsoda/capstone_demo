@@ -7,6 +7,9 @@
                                                     against the premises of the decisions in force (decision_watch.py)
     every KG_SYNC_INTERVAL seconds (600)            the system's Enterprise KG sync, when it gives one: changed meetings
                                                     and news events into the graph (kg/store.py), after the watch
+    every MEETING_EMBED_INTERVAL seconds (300)      the system's meeting embedding pass, when it gives one: vectors for
+                                                    finalized minutes that lack a current one (meeting_embeddings.py),
+                                                    on its own thread so the mail above never waits for the model
 
 Started only when MEETINGS_BACKGROUND_JOBS=1 (deployment) and the store is configured: tests and
 local runs never write on their own. Each pass takes a per-schema advisory lock, so two processes
@@ -55,15 +58,19 @@ def run_pass(store: MeetingStore, *, daily: bool) -> dict[str, int]:
 
 def start_meeting_jobs(store: MeetingStore, stop: threading.Event,
                        watch: Callable[[], dict[str, int]] | None = None,
-                       kg: Callable[[], dict] | None = None) -> threading.Thread | None:
+                       kg: Callable[[], dict] | None = None,
+                       embed: Callable[[], dict] | None = None) -> threading.Thread | None:
     """`watch`: the system's decision watch pass (decision_watch.watch_news over its articles), every
-    MEETINGS_WATCH_INTERVAL seconds (600). `kg`: the system's Enterprise KG sync pass, every KG_SYNC_INTERVAL seconds (600)."""
+    MEETINGS_WATCH_INTERVAL seconds (600). `kg`: the system's Enterprise KG sync pass, every KG_SYNC_INTERVAL seconds (600).
+    `embed`: the system's meeting embedding pass (meeting_embeddings.embed_pending), every MEETING_EMBED_INTERVAL
+    seconds (300), on a thread of its own."""
     if os.environ.get("MEETINGS_BACKGROUND_JOBS", "0") != "1" or not os.environ.get("MEETINGS_DATABASE_URL"):
         return None
     interval = max(10, _int_env("MEETINGS_DELIVERY_INTERVAL", 60))
     daily_hour = min(23, max(0, _int_env("MEETINGS_DAILY_HOUR", 9)))
     watch_every = max(60, _int_env("MEETINGS_WATCH_INTERVAL", 600))
     kg_every = max(60, _int_env("KG_SYNC_INTERVAL", 600))
+    embed_every = max(60, _int_env("MEETING_EMBED_INTERVAL", 300))
 
     def loop() -> None:
         last_daily, last_watch, last_kg = None, 0.0, 0.0
@@ -92,8 +99,23 @@ def start_meeting_jobs(store: MeetingStore, stop: threading.Event,
                 log.exception("meeting jobs (%s) failed", store.schema)
             stop.wait(interval)
 
+    def embed_loop() -> None:
+        while not stop.is_set():
+            try:
+                out = embed()
+                if out.get("embedded") or out.get("removed") or out.get("error"):
+                    log.info("meeting embeddings (%s): %s", store.schema, out)
+            except StoreUnavailable as e:
+                log.warning("meeting embeddings (%s): %s", store.schema, e)
+            except Exception:  # keep the loop alive; the next pass retries
+                log.exception("meeting embeddings (%s) failed", store.schema)
+            stop.wait(embed_every)
+
     thread = threading.Thread(target=loop, name=f"meeting-jobs-{store.schema}", daemon=True)
     thread.start()
-    log.info("meeting jobs (%s) started: every %ss, daily from %02d:00 KST%s%s", store.schema, interval, daily_hour,
-             f", decision watch every {watch_every}s" if watch else "", f", knowledge graph every {kg_every}s" if kg else "")
+    if embed:
+        threading.Thread(target=embed_loop, name=f"meeting-embed-{store.schema}", daemon=True).start()
+    log.info("meeting jobs (%s) started: every %ss, daily from %02d:00 KST%s%s%s", store.schema, interval, daily_hour,
+             f", decision watch every {watch_every}s" if watch else "", f", knowledge graph every {kg_every}s" if kg else "",
+             f", meeting embeddings every {embed_every}s" if embed else "")
     return thread

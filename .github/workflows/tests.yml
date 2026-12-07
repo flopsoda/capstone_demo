@@ -1,0 +1,64 @@
+# Every pull request and every push to main: backend tests (no network) on a fresh PostgreSQL with pgvector,
+# migration numbers unique per folder, and the frontend build and lint. Same commands as AGENTS.md "구현 후".
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: navitech_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      MEETINGS_TEST_DATABASE_URL: postgresql://postgres:ci@localhost:5432/navitech_test
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - name: Migration numbers are unique in each folder
+        run: |
+          status=0
+          for d in $(find app -type d \( -name sql -o -name meeting_migrations \)); do
+            dups=$(ls "$d" | grep -oE '^[0-9]{3}' | sort | uniq -d)
+            if [ -n "$dups" ]; then echo "::error::$d has more than one migration numbered $dups"; status=1; fi
+          done
+          exit $status
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: backend/pyproject.toml
+      - name: Korean fonts for the PDF reports
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends fonts-nanum
+      - name: Install (the deployment image's dependencies, and pytest)
+        run: |
+          python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']))" > /tmp/requirements.txt
+          pip install -r /tmp/requirements.txt "pytest>=8"
+      - name: Tests (no network)
+        run: python -m pytest -q -m "not network"
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run lint

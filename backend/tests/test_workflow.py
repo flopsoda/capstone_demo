@@ -131,22 +131,33 @@ class _ConceptEmbedder:
 
 
 def test_hybrid_meeting_search_matches_paraphrase_that_keyword_misses():
+    from app.library.workflows.meeting_embeddings import embed_pending
+
     # "밸류에이션 상한선" shares no keyword score >= 3 with MTG-2026-09-15, so keyword-only returns 0.
     kw_only = retrieve_meeting_context("밸류에이션 상한선 얼마였지?", [], use_semantic=False)
     assert kw_only["matched"] == 0 and kw_only["search"]["mode"] == "keyword"
-
-    hybrid = retrieve_meeting_context("밸류에이션 상한선 얼마였지?", [], embedder=_ConceptEmbedder())
+    emb = _ConceptEmbedder()
+    # A search embeds only its query: before the background pass no meeting has a vector, so nothing is found by meaning.
+    before = retrieve_meeting_context("밸류에이션 상한선 얼마였지?", [], embedder=emb)
+    assert before["search"]["semantic_hits"] == 0 and before["matched"] == 0
+    with MEETING_STORE.connect() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM meeting_embeddings").fetchone()["n"] == 0
+    assert embed_pending(MEETING_STORE, emb)["embedded"] == 3
+    hybrid = retrieve_meeting_context("밸류에이션 상한선 얼마였지?", [], embedder=emb)
     assert hybrid["search"]["mode"] == "hybrid"
     assert [m["id"] for m in hybrid["meetings"]] == ["MTG-2026-09-15"]
 
 
 def test_hybrid_meeting_search_enforces_viewer_clearance():
-    # First warm up embeddings as EXECUTIVE (clearance 4) so MTG-2026-09-15 (대외비, 3) is in meeting_embeddings.
+    from app.library.workflows.meeting_embeddings import embed_pending
+
     emb = _ConceptEmbedder()
+    embed_pending(MEETING_STORE, emb)  # MTG-2026-09-15 (대외비, 3) has a vector like the others
     assert [m["id"] for m in retrieve_meeting_context("밸류에이션 상한선", [], embedder=emb)["meetings"]] == ["MTG-2026-09-15"]
-    # STAFF (clearance 2) must NEVER retrieve MTG-2026-09-15 even via semantic search.
+    # STAFF (clearance 2) must NEVER retrieve MTG-2026-09-15, and the vector search itself must not find it (SQL filter).
     staff_out = retrieve_meeting_context("밸류에이션 상한선", [], viewer=STAFF, embedder=emb)
     assert "MTG-2026-09-15" not in [m["id"] for m in staff_out["meetings"]]
+    assert staff_out["search"]["semantic_hits"] == 0
 
 
 def test_hybrid_meeting_search_falls_back_to_keyword_when_embedder_down():
@@ -166,12 +177,24 @@ def test_hybrid_meeting_search_falls_back_to_keyword_when_embedder_down():
     assert [m["id"] for m in out["meetings"]] == ["MTG-2026-09-15"]
 
 
-def test_finalizing_and_correcting_minutes_updates_meeting_embedding(monkeypatch):
-    from app.library.workflows import meeting_embeddings, meeting_minutes
+def test_a_meeting_found_by_words_only_stays_when_the_best_is_found_both_ways(monkeypatch):
+    from app.library.workflows import meeting_context_retrieval
+
+    # Words find 08-27 and 09-15; meaning finds 09-15 only, which then leads. RRF scores are ranks: 08-27 (1/61) is
+    # below 0.6 × 09-15's (1/61 + 1/62), and a cut on that ratio used to drop every meeting found one way only.
+    monkeypatch.setattr(meeting_context_retrieval, "search_by_meaning", lambda *a, **k: [{"id": "MTG-2026-09-15", "similarity": 0.9}])
+    out = retrieve_meeting_context("반도체 투자 검토", [], embedder=_ConceptEmbedder())
+    assert out["search"]["mode"] == "hybrid"
+    assert [m["id"] for m in out["meetings"]] == ["MTG-2026-09-15", "MTG-2026-08-27"]
+
+
+def test_the_background_pass_embeds_final_minutes_and_follows_their_changes(monkeypatch):
+    from app.library.workflows import meeting_minutes
+    from app.library.workflows.meeting_embeddings import embed_pending
 
     monkeypatch.setenv("MEETINGS_CONFIRM_GROUPS", "*")
-    monkeypatch.setattr(meeting_embeddings, "meeting_embedder", lambda: _ConceptEmbedder())
-
+    emb = _ConceptEmbedder()
+    assert embed_pending(MEETING_STORE, emb) == {"model": "test:concepts", "embedded": 3, "pending": 0, "removed": 0}
     draft = meeting_minutes.save_minutes(
         store=MEETING_STORE, viewer=EXECUTIVE,
         title="해외 지사 합병 검토", date="2026-10-20",
@@ -180,13 +203,9 @@ def test_finalizing_and_correcting_minutes_updates_meeting_embedding(monkeypatch
         action_items=[{"text": "법무 검토", "owner": "법무팀", "due": "2026-11-10"}],
         finalize=False,
     )
-    assert draft["status"] == "draft"
-    with MEETING_STORE.connect() as conn:
-        assert conn.execute("SELECT count(*) AS n FROM meeting_embeddings").fetchone()["n"] == 0
-
+    assert draft["status"] == "draft" and embed_pending(MEETING_STORE, emb)["embedded"] == 0  # a draft is not searched
     final = meeting_minutes.save_minutes(
-        store=MEETING_STORE, viewer=EXECUTIVE,
-        meeting_id=draft["meeting_id"],
+        store=MEETING_STORE, viewer=EXECUTIVE, meeting_id=draft["meeting_id"],
         title="해외 지사 합병 검토", date="2026-10-20",
         summary="유럽 영업 지사 합병 확정",
         decisions=[{"speaker": "CEO", "statement": "해외 법인 통합 확정"}],
@@ -194,19 +213,46 @@ def test_finalizing_and_correcting_minutes_updates_meeting_embedding(monkeypatch
         finalize=True,
     )
     assert final["finalized"] is True
+    with MEETING_STORE.connect() as conn:  # saving the minutes does not call the model: the next pass does
+        assert conn.execute("SELECT count(*) AS n FROM meeting_embeddings").fetchone()["n"] == 3
+    assert embed_pending(MEETING_STORE, emb)["embedded"] == 1
     with MEETING_STORE.connect() as conn:
-        row1 = conn.execute("SELECT model, content_hash FROM meeting_embeddings").fetchone()
-    assert row1 is not None and row1["model"] == "test:concepts"
-
+        mid = conn.execute("SELECT id FROM meetings WHERE code = %s", (draft["meeting_id"],)).fetchone()["id"]
+        row1 = conn.execute("SELECT content_hash FROM meeting_embeddings WHERE meeting_id = %s", (mid,)).fetchone()
+        conn.execute("UPDATE action_items SET status = 'in_progress' WHERE meeting_id = %s", (mid,))
+    assert embed_pending(MEETING_STORE, emb)["embedded"] == 0  # a status change is not new content
     meeting_minutes.save_minutes(
-        store=MEETING_STORE, viewer=EXECUTIVE,
-        meeting_id=draft["meeting_id"],
+        store=MEETING_STORE, viewer=EXECUTIVE, meeting_id=draft["meeting_id"],
         title="해외 지사 합병 검토", date="2026-10-20",
         summary="유럽 영업 지사 합병 정정 (노무 조건 추가)",
         decisions=[{"speaker": "CEO", "statement": "해외 법인 통합 및 노무 보호 대책 확정"}],
         action_items=[{"text": "법무 검토", "owner": "법무팀", "due": "2026-11-10"}],
         correction_reason="노무 조건 반영",
     )
+    assert embed_pending(MEETING_STORE, emb)["embedded"] == 1
     with MEETING_STORE.connect() as conn:
-        row2 = conn.execute("SELECT model, content_hash FROM meeting_embeddings").fetchone()
+        row2 = conn.execute("SELECT content_hash FROM meeting_embeddings WHERE meeting_id = %s", (mid,)).fetchone()
     assert row2["content_hash"] != row1["content_hash"]
+
+
+def test_meetings_go_to_an_external_provider_only_up_to_internal(monkeypatch):
+    from app.library.workflows import meeting_embeddings
+    from app.library.workflows.memory.embedding import OpenAIEmbedder
+
+    class External(OpenAIEmbedder):  # an external API (OpenAI), answering offline here
+        def embed_documents(self, texts):
+            return _ConceptEmbedder().embed_documents(texts)
+
+    ext = External("test-model", "test-key")
+    assert meeting_embeddings.embed_pending(MEETING_STORE, ext)["embedded"] == 2  # 09-15 (대외비) never leaves
+    with MEETING_STORE.connect() as conn:
+        sent = [r["code"] for r in conn.execute(
+            "SELECT m.code FROM meeting_embeddings e JOIN meetings m ON m.id = e.meeting_id WHERE e.model = %s ORDER BY m.code", (ext.name,))]
+        assert sent == ["MTG-2026-07-08", "MTG-2026-08-27"]
+        conn.execute("UPDATE meetings SET classification = 3 WHERE code = 'MTG-2026-07-08'")  # raised later
+    assert meeting_embeddings.embed_pending(MEETING_STORE, ext)["removed"] == 1
+    # not configured: nothing is sent anywhere, and the conversation memory's provider is not followed
+    monkeypatch.setenv("MEETING_EMBED_PROVIDER", "")
+    monkeypatch.setenv("MEMORY_EMBED_PROVIDER", "openai")
+    monkeypatch.setenv("MEMORY_EMBED_API_KEY", "memory-key")
+    assert meeting_embeddings.meeting_embedder() is None and meeting_embeddings.embed_pending(MEETING_STORE) == {}

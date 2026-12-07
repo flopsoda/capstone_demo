@@ -111,12 +111,13 @@ K Electronics Super
 - **대화 기억 (2026-11-21, 2026-12-07 2-Tier 개선, `runtime/memory.py` · `library/workflows/memory/`).** Super Agent는 사용자와의 직접 대화를 사용자별로 계속 기억한다.
   `SuperAgent(…, memory=MEMORY)`(system의 `__init__.py`: `SuperAgentMemory(MemoryStore(MEETING_STORE))`, 그 system의 schema 안 `mem_*` 테이블)이면
   `run_super`가 `direct` 호출에서만 (1) 시작할 때 **2-Tier**로 기억을 불러온다:
-  - **Tier 1 (상시 지시 · 선호, `mem_preferences`)**: `extractor.py`(`MEMORY_EXTRACT_PREFERENCES=llm|rule|off`)가 대화에서 추출해 최신 상태로 유지(충돌 시 `superseded`, 철회 시 `revoked`)하는 사용자 규칙·선호를 주제 유사도와 무관하게 `[사용자 지시 · 선호]` 블록으로 항상 주입한다.
-  - **Tier 2 (에피소드 대화, `mem_turns` · `mem_chunks` · `mem_embeddings`)**: 현재 요청(짧은 문장이나 "그 회사 · 아까 · 해당" 같은 지시어가 있으면 `[이전 대화]`의 직전 실질 발화로 보강)과 가까운 과거 대화를 OpenAI 임베딩 + pgvector 코사인(주, Tier 1 활성 시 기본 0.36 · 비활성 시 0.30)과 pg_trgm 낱말(보조)로 찾아 RRF + 시간 감쇠(`MEMORY_RECENCY_DAYS`, 기본 30일)로 합쳐 최대 4개를 오래된 것부터 시각과 함께 `[관련 과거 대화]`로 붙인다.
-  (LangGraph `config["configurable"]["memory_context"]` — state에 넣지 않음), (2) `agent_end` 뒤에 현재 요청 · 최종 응답 · 위임/A2A한 내용을 `run_id`당 한 번 저장·임베딩하고, 상시 지시·선호 변경 사항을 추출해 반영한다.
+  - **Tier 1 (상시 지시 · 선호, `mem_preferences`)**: 사용자가 계속 적용해 달라고 한 지시 · 선호를 Super Agent가 Tool `manage_user_preferences`(list · add · revoke, Skill `user_preferences`)로 저장 · 변경 · 취소하고(같은 topic이나 `replaces_id`면 `superseded`, 취소는 id로 `revoked`), 주제 유사도와 무관하게 `[사용자 지시 · 선호]` 블록(`#id [topic] 내용`)으로 항상 주입한다. 저장되는 내용은 이번 요청의 사용자 말 그대로여야 한다(공백 · 문장부호 무시 부분 문자열, 4자 이상; 아니면 거절) — 모델이 바꿔 쓴 문장이나 응답 · 첨부의 문장이 규칙이 되지 않는다. 주인은 run의 principal이고 A2A · 로그인 없는 요청에서는 거절한다 (2026-12-07: 대화 뒤 LLM이 자동 추출해 확인 없이 저장하던 방식을 대체, 12장 33).
+  - **Tier 2 (에피소드 대화, `mem_turns` · `mem_chunks` · `mem_embeddings`)**: 현재 요청(짧은 문장이나 "그 회사 · 아까 · 해당" 같은 지시어가 있으면 `[이전 대화]`의 직전 실질 발화로 보강)과 가까운 과거 대화를 OpenAI 임베딩 + pgvector 코사인(주, 그 사용자에게 저장된 지시가 있으면 기본 0.36 · 없으면 0.30)과 pg_trgm 낱말(보조)로 찾아 RRF로 합쳐 최대 4개를 오래된 것부터 시각과 함께 `[관련 과거 대화]`로 붙인다. RRF는 차이 0.02 이내의 유사도를 같은 순위로 보고(데이터베이스의 순서가 순위가 되지 않게), 후보를 최신순으로 늘어놓은 세 번째 목록을 가중치 0.25(`MEMORY_RECENCY_WEIGHT`, 0이면 끔)로 더한다: 관련도가 비슷한 대화끼리만 최근 것이 앞서고, 오래되었지만 가장 관련 있는 대화가 새 대화에 밀리지 않는다.
+  (LangGraph `config["configurable"]["memory_context"]` — state에 넣지 않음), (2) `agent_end` 뒤에 현재 요청 · 최종 응답 · 위임/A2A한 내용을 `run_id`당 한 번 저장·임베딩한다 (지시 저장은 그 run 안의 Tool 호출로만; 대화 뒤 모델 호출 없음).
   요청에 gateway가 붙인 `[이전 대화]`에 이미 있는 대화는 주입하지 않는다(최근 대화와 중복 방지). 문단은 "지금 요청과 다르면 지금 요청, 과거 지시끼리 다르면 최근 것,
   회사 데이터의 근거로 쓰지 말고 필요하면 다시 위임"을 알린다. 조회는 기존 이벤트 `tool_start` / `tool_end`(tool `recall_conversation_memory`, `args.auto = true`, `result`에 `memories` · `preferences`)로
-  보고되며 모델이 부르는 Tool이 아니다 (위임 Tool 목록 · 근거 검사 · A2A는 그대로). 기억·추출이 실패하면 기억 없이 답한다.
+  보고되며 모델이 부르는 Tool이 아니다 (위임 Tool 목록 · 근거 검사 · A2A는 그대로). 기억이 실패하면 기억 없이 답한다.
+  Super Agent의 Tool은 위임이 기본이고, 위임이 아니라고 밝힌 Tool(`metadata["handoff"] = False`: `manage_user_preferences`)만 `tool_start` / `tool_end`로 실행하며 인자 오류를 모델에 돌려준다(`agent_core.is_plain_super_tool`). A2A run의 "위임 없이 답함" 검사는 위임 Tool 호출만 센다.
   누구의 기억인가: principal의 email(gateway 서명). principal이 없으면(로컬 UI) `MEMORY_ANONYMOUS_USER`를 줄 때만. A2A run(`origin = "a2a"`)은 읽지도 쓰지도 않는다 —
   배포에서는 사용자가 Group Super와만 대화하므로 Group의 기억만 쌓인다. 임베딩 제공자는 `MEMORY_EMBED_PROVIDER`(openai | ollama | none)로 바꾸고, 벡터는 모델별 행
   (`mem_embeddings(chunk_id, model)`)이라 모델을 바꾸면 `python -m app.library.workflows.memory.reembed --schema grp`가 새 모델의 벡터를 채운다 (그 전에는 낱말로만 찾음).
@@ -196,7 +197,9 @@ Advisory Agent  → query_enterprise_kg · run_mna_review · record_advisory_opi
 - `run_meeting_context_retrieval(query, topics, meeting_id?, date_from?, date_to?)` → `library/workflows/meeting_context_retrieval.retrieve_meeting_context`:
   열람 가능한 회의 중 **확정 회의록**만(id로 한 회의를 볼 때는 초안 포함) 키워드 점수(topic 3점, title 2점, decision 1점, 절대/상대 threshold)와
   **의미 검색(임베딩 + pgvector 코사인, `meeting_embeddings.py`, SQL 안에서 `VISIBLE` 권한 필터 선적용)**을 RRF로 합쳐 고른다 (2026-12-07 추가; 임베딩 미설정 · 장애 시 키워드 단독 폴백).
-  확정·정정(`save_meeting_minutes`) 시 자동 임베딩하며 미임베딩 확정 회의는 조회 시 지연 임베딩한다 (`python -m app.library.workflows.meeting_embeddings --schema grp` 일괄 실행 가능).
+  어느 한 방식으로 찾은 회의도 후보로 남는다(RRF 점수는 순위라 그 비율로 자르지 않음; 의미 검색 쪽은 유사도 하한 0.34와 최고값 0.08 이내로 거름).
+  조회는 질의만 임베딩한다. 회의의 벡터는 배경 작업(`jobs.py`, `MEETING_EMBED_INTERVAL` 300초, 별도 스레드)의 `embed_pending`이 만든다: 확정 회의 중 벡터가 없거나 내용(`meeting_document`: 제목 · 주제 · 요약 · 결정 · 미결 쟁점 · 할 일 문장, 발언자와 진행 상태 제외)이 바뀐 회의만, 한 번에 64건까지 (`python -m app.library.workflows.meeting_embeddings --schema grp`로 일괄).
+  임베딩 제공자는 `MEETING_EMBED_PROVIDER`(기본 `none`, `ollama` · `openai`)와 `MEETING_EMBED_*`로만 정하고 대화 기억의 `MEMORY_EMBED_*`를 따르지 않는다. 외부 제공자(`openai`)에는 사내(2) 이하 회의만 보내고, 등급이 올라간 회의의 벡터는 다음 배경 작업이 지운다.
   반환 dict의 기존 key(`matched`, `meetings[].id · date · title · decisions[{speaker, statement}] · open_action_items[{text, owner}]`)는 유지하고
   `summary`, 결정의 `ref`(예: `MTG-2026-09-15-D1`) · `kind`, `open_issues`, Action Item의 `id · due · status · overdue_days`, 검색 메타정보(`search`)를 더했다 (frontend 렌더 · gateway 감사로그 호환).
 - `save_meeting_minutes(title, date, summary, decisions?, action_items?, attendees?, topics?, body?, classification, location?, meeting_id?, finalize, correction_reason?)` → `meeting_minutes.save_minutes`:
@@ -773,7 +776,7 @@ LLM: `backend/app/runtime/llm.py` — 기본은 `ChatOllama`, Ollama Cloud(`http
 
 | 파일 | LLM 필요 | 검증 내용 |
 | --- | --- | --- |
-| `backend/tests/test_workflow.py` | 아니오 (테스트 DB) | 회의 조회 workflow — 회의 저장소 seed 위에서 기존 검색 결과 그대로, 등급 필터(대외비 회의는 사내 사용자에게 읽히지 않음), id · 기간 조회 |
+| `backend/tests/test_workflow.py` | 아니오 (테스트 DB) | 회의 조회 workflow — 회의 저장소 seed 위에서 기존 검색 결과 그대로, 등급 필터(대외비 회의는 사내 사용자에게 읽히지 않음), id · 기간 조회, 하이브리드 검색(조회는 질의만 임베딩 · 배경 작업 뒤 의미로 찾음 · 사내 사용자에게는 벡터 검색 단계부터 대외비 없음 · 모델 장애 시 키워드 · 한 방식으로만 찾은 회의도 유지), 배경 임베딩(초안 제외 · 저장 시 모델 호출 없음 · 정정하면 다시 · 할 일 상태 변경은 아님 · 외부 제공자에는 사내 이하만, 등급이 오르면 벡터 삭제 · 미설정이면 대화 기억 설정을 따르지 않음) |
 | `backend/tests/test_meeting_records.py` | 아니오 (테스트 DB) | 회의록 초안 → 확정(담당 · 기한 없으면 확정 안 됨) → 정정(사유 필수, snapshot, Action Item 유지), 쓰기 권한(등급 · A2A), 진행 조회(지연 순 · 건수 · 담당 · 기간 · 키워드), 갱신 이력과 후보, 일정 예약 · 이월 · 취소, viewer가 run의 principal에서 오는지, system별 저장소 분리, 저장소 없음 → 오류 결과 |
 | `backend/tests/test_news_workflow.py` | 아니오 (테스트 DB) | 뉴스 리스크 view를 초기 데이터가 등록된 system 저장소로 (기업 이름 · 연결된 영문 이름, category 필터, 정렬, 후속 보도 묶기 · 추세, 확인 사항, 우호적 보도, 등록 기사의 id · 날짜 · 매체 유지, 저장소 없음 → 오류), NeuroEdge · Group 결과가 `tests/news_risk_golden.json`과 같은지(회귀 방지) |
 | `backend/tests/test_news_briefing.py` | 아니오 | 브리핑 view (단계 순서, 다른 매체의 같은 이야기 = 한 topic, 기사 · 사건 LLM 분석과 실패 시 규칙(stance는 추측하지 않음), 근거 기사 id 검증, 근거 구절이 원문에 없는 사실은 버림 · 잘못 인용한 기사 id 바로잡음 · 숫자가 바뀐 구절은 불일치, 매체 1곳 = 단독 보도 · 독립 매체 2곳 = 확인됨 · 통신사 기사 전재 두 곳 = 단독 보도, 같은 사건을 매체마다 다르게 보도하면 기사별 stance · 매체별 논조가 갈림(topic 값 복사 회귀 방지), risk와 stance 독립, risk purpose, 시나리오 기사가 같은 파이프라인 · 등록된 분석으로 브리핑됨, `days` 기본값 = 조회 기간 · 상한) |
@@ -808,7 +811,7 @@ LLM: `backend/app/runtime/llm.py` — 기본은 `ChatOllama`, Ollama Cloud(`http
 | News 데이터 | system별 Postgres 뉴스 저장소(`kelec_news` / `grp_news`, 사건 영속, 키워드 + 임베딩 하이브리드 검색) 하나: `data/news.json`을 초기 데이터(기사 · 사건 · 분석 · 언급)로 등록하고 언론사 RSS · 뉴스 sitemap → 본문 추출로 모은 기사를 같은 테이블에 쌓는다. 요청 시 수집 + 주기 수집 CLI가 같은 파이프라인, 조회 기간 기본 120일 | 검색 API 등 추가 출처(미결정). KG의 엔티티 id를 `news_mentions.entity_ref`에 되돌려 쓰기(미구현, 지금은 KG 쪽 `kg_mention_links`에만 있음) |
 | Advisory 데이터 | `data/companies.json` 고정 fixture + 결정적 규칙 evaluator | 실제 재무 모델 / 밸류에이션 / 실사 데이터 (evaluator만 교체) |
 | Workflow 결과 렌더링 | `toolResultBlocks`가 Tool 이름별 `switch` (meeting, news, advisory 전용 렌더) | Tool이 늘어나도 frontend가 Tool별 지식을 과도하게 갖지 않는 방식 (미결정) |
-| Super Agent의 대화 기억 | 2-Tier 기억: 직접 대화를 사용자별로 저장 · 임베딩(pgvector + pg_trgm RRF · 시간 감쇠 · 지시어 보강)하고, 상시 지시 · 선호(`mem_preferences`)를 별도 추출 · 충돌 갱신 · 철회해 주제 무관 자동 주입 (A2A 제외) | 에피소드 대화 요약 · 통합, 지시의 유효기간, gateway `chat_id`로 대화 단위 구분, 삭제 동기화 (미결정) |
+| Super Agent의 대화 기억 | 2-Tier 기억: 직접 대화를 사용자별로 저장 · 임베딩(pgvector + pg_trgm RRF · 최신순 보조 목록 · 지시어 보강)하고, 사용자가 요청한 상시 지시 · 선호(`mem_preferences`)는 Tool `manage_user_preferences`로 사용자 말 그대로 저장 · 변경 · 취소해 주제 무관 자동 주입 (A2A 제외) | 에피소드 대화 요약 · 통합, 지시의 유효기간, gateway `chat_id`로 대화 단위 구분, 삭제 동기화 (미결정) |
 | 상위 Agent로의 결과 전달 | 최종 응답 문자열만 `ToolMessage`. Advisory에 필요한 이전 결과는 K Super가 쓴 `task` 문장으로만 전달. 종합도 K Super가 history의 텍스트만 보고 쓴다 | 필요 시 범용 `artifacts` / `context` 구조 (미결정) |
 | K Super 최종 응답의 frontend 표시 | `agent_end.response` 문자열을 그대로 메시지로 표시 (줄바꿈 유지) | 같음 또는 구조화 표시 (미결정, 12장 4·5번) |
 | 오류 귀속 | `AgentError`가 없으면 run의 `root_agent`로 귀속 | 실행 중인 Agent에 정확히 귀속 |
@@ -1015,6 +1018,12 @@ Step 7·8을 real로 바꾸는 대신, 시스템을 **같은 플랫폼 기반 �
         모델이 인자 이름을 흔히 다르게 쓰는 경우(시나리오 이름 · 중첩, 회의 기준 · 관점 필드 이름, 조건 문자열)는 받아 주고, 모르는 이름은 오류로 돌려준다.
     (e) Open WebUI에 보고서 카드 · 내려받기를 띄우려면 navitech gateway · loader.js 변경이 필요하다(`a2a_end.artifacts` → 카드, `POST /api/reports` 중계). Vite UI에는 보고서 열람 화면을 두지 않았다.
     (f) 보고서 PDF는 나눔고딕이 있어야 만든다(`REPORT_FONT_DIR`, agent-backend 이미지에는 `fonts-nanum`). 저장된 판단은 지우지 않는다(보존 기간 없음).
+33. **사용자 지시 저장과 회의 임베딩 (2026-12-07 결정 · 구현됨).** 2026-12-07 main에 들어온 2-Tier 기억 · 회의 하이브리드 검색을 검토한 결과로 정했다.
+    (a) 상시 지시는 대화 뒤 LLM이 자동 추출해 확인 없이 저장하지 않고, 사용자가 요청할 때 Super Agent가 Tool `manage_user_preferences`로 사용자 말 그대로 저장한다(선택지: 자동 추출 · Tool · 저장 전 확인 질문 중 Tool).
+        이유: 자동 추출은 모델의 바꿔 쓴 문장과 응답 · 첨부의 문장까지 영구 지시로 만들었고, 에이전트는 저장 사실을 몰라 "영구 저장 기능이 없다"고 답했으며, 매 대화에 모델 호출이 하나 늘었다.
+    (b) 회의 임베딩 제공자는 `MEETING_EMBED_PROVIDER`로만 켜고(기본 끔) 외부 제공자에는 사내 이하만 보낸다. 조회는 질의만 임베딩하고 회의 벡터는 배경 작업이 만든다.
+    (c) RRF 점수는 순위이므로 그 비율로 결과를 자르지 않는다. 최신성은 곱셈 감쇠가 아니라 가중치가 작은 세 번째 순위 목록으로 넣는다.
+    남은 점: 저장된 지시를 보여 주는 화면은 없다(채팅에서 "내 지시 목록"); 지시의 유효기간 · 삭제 동기화는 30(b)와 같이 미결정.
 
 
 ---
