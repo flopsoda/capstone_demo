@@ -240,8 +240,9 @@ class NewsStore:
         """Stored articles published in the window that match `min_match` (default: all) of the groups — a group
         is matched by any of its words in the title, description or body (spacing and joining marks ignored) or as
         a name the article is linked to (news_mentions), an entity group only by the articles tagged with its
-        entity — best first: groups matched (in the headline counting double), then newest. `matched` and
-        `score` are on each row."""
+        entity — best first: groups matched (in the headline counting double), then newest. When groups name
+        entities, an article must be tagged with one of them, whatever else it matches: most of "삼성전자 HBM 수율"
+        is not an article about another company's HBM yield. `matched` and `score` are on each row."""
         groups = _as_groups(terms)
         if not groups:
             return []
@@ -262,6 +263,9 @@ class NewsStore:
                         f"WHERE m.article_id = a.id AND {_squeezed('m.surface')} = ANY(%(s{i})s)))")
                 title = f"{_squeezed('a.title')} LIKE ANY(%(w{i})s)"
             flags.append(f"{text} AS c{i}, {title} AS t{i}")
+        named = [f"f.c{i}" for i, g in enumerate(groups) if g.entity]
+        if named:
+            where.append(f"({' OR '.join(named)})")
         matched = " + ".join(f"f.c{i}::int" for i in range(len(groups)))
         score = " + ".join(f"(CASE WHEN f.t{i} THEN 2 WHEN f.c{i} THEN 1 ELSE 0 END)" for i in range(len(groups)))
         with self.connect() as conn:

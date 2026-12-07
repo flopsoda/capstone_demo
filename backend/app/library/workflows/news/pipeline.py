@@ -276,9 +276,13 @@ def gather(store: NewsStore, feeds: list[Feed], fetcher: Fetcher, query: str, *,
         r["syndicated_from"] = r.get("syndicated_from") or copies.get(r["id"])
 
     mention_rows = []
+    # A word that names an entity is the tagger's (entities.tag counts it as a name standing alone): a plain substring
+    # count here would overwrite that row ("뉴로엣지랩스" in a headline is not 뉴로엣지 in the headline).
+    tagged = {squeeze(w) for g in groups if g.entity for w in (g.term, *g.words)}
+    plain = [t for t in terms if squeeze(t) not in tagged]
     for r in rows:
         title, text = squeeze(r["title"]), squeeze(f"{r['title']} {r['summary']} {r['body']}")
-        counts = ((t, text.count(squeeze(t))) for t in terms)
+        counts = ((t, text.count(squeeze(t))) for t in plain)
         mention_rows.extend((r["id"], t, n, squeeze(t) in title) for t, n in counts if n)  # names the text really has
     store.save_mentions(mention_rows)
 

@@ -10,6 +10,8 @@ import pytest
 
 from app.library.workflows import news_watch
 from app.library.workflows.meeting_store import Viewer
+from app.library.workflows.news import entities
+from app.library.workflows.news.entities import Entity
 from app.library.workflows.news.feeds import KST
 
 NOW = datetime(2026, 11, 17, 8, 30, tzinfo=KST)  # a Tuesday
@@ -127,6 +129,30 @@ def test_briefing_action_reuses_the_latest_and_makes_one_when_stale(news_db):
     assert first["id"] == again["id"] and len(calls) == 1 and first["cadence"] == "now"
     fresh = news_watch.manage(news_db, CEO, "briefing", brief=fake_brief(calls), refresh=True, now=NOW + timedelta(hours=2))["briefing"]
     assert fresh["id"] != first["id"] and len(calls) == 2
+
+
+def test_a_briefing_is_shown_only_with_the_access_it_was_made_with(news_db, monkeypatch):
+    """A briefing quotes decisions the user's clearance allowed when it was made: lowered since, the user gets a new one,
+    and the scheduled briefings use the new access from then on."""
+    monkeypatch.setenv("NEWS_BRIEFING_HOUR", "7")
+    news_watch.manage(news_db, CEO, "add", subject="뉴로엣지", kind="company", now=NOW)
+    kg = FakeKG()
+    news_watch.run_due(news_db, brief=fake_brief(), kg=kg, now=NOW)  # made with clearance 4
+    lowered = Viewer("ceo@example.com", "김대표", frozenset({"executive"}), 2, True)
+    shown = news_watch.manage(news_db, lowered, "briefing", brief=fake_brief(), kg=kg, now=NOW + timedelta(minutes=30))["briefing"]
+    assert shown["cadence"] == "now" and [a[1] for a in kg.asked] == [4, 2]  # made again, with clearance 2
+    same = news_watch.manage(news_db, lowered, "briefing", brief=fake_brief(), kg=kg, now=NOW + timedelta(hours=1))["briefing"]
+    assert same["id"] == shown["id"] and len(kg.asked) == 2  # the same access: the stored one
+    with news_db.connect() as conn:
+        assert conn.execute("SELECT owner_clearance FROM news_watches").fetchone()["owner_clearance"] == 2
+
+
+def test_a_users_aliases_do_not_change_the_company_datas_entity(news_db):
+    with news_db.connect() as conn:
+        entities.upsert(conn, Entity.make("뉴로엣지", ["NeuroEdge"]), source="company_data")
+    news_watch.manage(news_db, CEO, "add", subject="뉴로엣지", kind="company", aliases=["엣지"], now=NOW)
+    with news_db.connect() as conn:
+        assert conn.execute("SELECT aliases FROM news_entities WHERE id = 'org:뉴로엣지'").fetchone()["aliases"] == ["뉴로엣지", "NeuroEdge"]
 
 
 def test_the_job_makes_each_users_briefing_once_when_due(news_db, monkeypatch):

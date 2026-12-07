@@ -148,17 +148,21 @@ def resolve(conn: psycopg.Connection, term: str) -> Entity | None:
 
 
 TAG_BATCH = 5000
+# A collection run stamps what it saves with its start time and may run SCHEDULED_BUDGET (600 s) or so: a tagger that
+# finished meanwhile (a request, the other system's...) must not have moved this entity's mark past those articles.
+TAG_OVERLAP = timedelta(minutes=20)
 
 
 def tag(store: NewsStore, *, ids: list[str] | None = None, window_days: int, now: datetime) -> dict[str, int]:
     """news_mentions for each entity (all, or `ids`) over the articles discovered or fetched since it was last
-    tagged — the whole window for one never tagged. Articles a data file registered with the company (their
-    mention rows) are linked as they are. Returns {entity id: articles that name it now}."""
+    tagged (less TAG_OVERLAP) — the whole window for one never tagged. Articles a data file registered with the company
+    (their mention rows) are linked as they are. One tagger at a time per entity (its row is locked until the end).
+    Returns {entity id: articles newly linked to it}."""
     out: dict[str, int] = {}
     since = now - timedelta(days=window_days)
     with store.connect() as conn:
         for e in load(conn, ids):
-            mark = conn.execute("SELECT tagged_until FROM news_entities WHERE id = %s", (e.id,)).fetchone()["tagged_until"]
+            mark = conn.execute("SELECT tagged_until FROM news_entities WHERE id = %s FOR UPDATE", (e.id,)).fetchone()["tagged_until"]
             keys = [squeeze(a) for a in e.aliases]
             if mark is None:  # new names (or never tagged): the old links go, every article is looked at again
                 conn.execute("""DELETE FROM news_mentions m USING news_articles a
@@ -168,27 +172,39 @@ def tag(store: NewsStore, *, ids: list[str] | None = None, window_days: int, now
                     WHERE a.id = m.article_id AND a.fetch_status = 'imported' AND m.entity_ref IS NULL
                       AND {_squeezed('m.surface')} = ANY(%s)""", (e.id, keys))
             likes = " OR ".join(f"{_squeezed('a.title', 'a.summary', 'a.body')} LIKE %s" for _ in keys)
-            rows = conn.execute(
-                f"""SELECT a.id, a.title, a.summary, a.body, a.fetch_status, greatest(a.discovered_at, coalesce(a.fetched_at, a.discovered_at)) AS seen
-                    FROM news_articles a
-                    WHERE a.published_at >= %s AND (%s::timestamptz IS NULL
-                          OR greatest(a.discovered_at, coalesce(a.fetched_at, a.discovered_at)) > %s)
-                      AND ({likes})
-                    ORDER BY seen LIMIT %s""",
-                (since, mark, mark, *[f"%{_like(k)}%" for k in keys], TAG_BATCH)).fetchall()
-            found = 0
-            for r in rows:
-                n = count(e, f"{r['title']}\n{r['summary']}\n{r['body']}")
-                if n:
-                    found += 1
-                    conn.execute(
-                        """INSERT INTO news_mentions (article_id, surface, mentions, in_title, entity_ref) VALUES (%s, %s, %s, %s, %s)
-                           ON CONFLICT (article_id, surface) DO UPDATE SET mentions = EXCLUDED.mentions,
-                               in_title = EXCLUDED.in_title, entity_ref = EXCLUDED.entity_ref""",
-                        (r["id"], e.surface(), n, named(e, r["title"]), e.id))
-                elif r["fetch_status"] != "imported":  # only a namesake (or no longer the entity): not this entity's article
-                    conn.execute("DELETE FROM news_mentions WHERE article_id = %s AND entity_ref = %s", (r["id"], e.id))
-            done = rows[-1]["seen"] if len(rows) == TAG_BATCH else now
+            seen = "greatest(a.discovered_at, coalesce(a.fetched_at, a.discovered_at))"
+            after = (mark - TAG_OVERLAP, "") if mark is not None else None
+            found, last = 0, None
+            while True:  # in (seen, id) order, batch after batch: articles of one run share one `seen`
+                rows = conn.execute(
+                    f"""SELECT a.id, a.title, a.summary, a.body, a.fetch_status, {seen} AS seen
+                        FROM news_articles a
+                        WHERE a.published_at >= %s AND (%s::timestamptz IS NULL OR ({seen}, a.id) > (%s, %s))
+                          AND ({likes})
+                        ORDER BY seen, a.id LIMIT %s""",
+                    (since, *((None, None, None) if after is None else (after[0], after[0], after[1])),
+                     *[f"%{_like(k)}%" for k in keys], TAG_BATCH)).fetchall()
+                linked = {x["article_id"] for x in conn.execute(
+                    "SELECT article_id FROM news_mentions WHERE entity_ref = %s AND article_id = ANY(%s)",
+                    (e.id, [r["id"] for r in rows])).fetchall()}
+                for r in rows:
+                    n = count(e, f"{r['title']}\n{r['summary']}\n{r['body']}")
+                    if n:
+                        found += r["id"] not in linked
+                        conn.execute(
+                            """INSERT INTO news_mentions (article_id, surface, mentions, in_title, entity_ref) VALUES (%s, %s, %s, %s, %s)
+                               ON CONFLICT (article_id, surface) DO UPDATE SET mentions = EXCLUDED.mentions,
+                                   in_title = EXCLUDED.in_title, entity_ref = EXCLUDED.entity_ref""",
+                            (r["id"], e.surface(), n, named(e, r["title"]), e.id))
+                    elif r["fetch_status"] != "imported":  # only a namesake (or no longer the entity): not this entity's article
+                        conn.execute("DELETE FROM news_mentions WHERE article_id = %s AND entity_ref = %s", (r["id"], e.id))
+                if rows:
+                    last = rows[-1]["seen"]
+                    after = (last, rows[-1]["id"])
+                if len(rows) < TAG_BATCH:
+                    break
+            # Every article seen up to now is done; a later one is stamped later, or within TAG_OVERLAP of this mark.
+            done = max(now, last) if last is not None else now
             conn.execute("UPDATE news_entities SET tagged_until = %s WHERE id = %s", (done, e.id))
             out[e.id] = found
     return out

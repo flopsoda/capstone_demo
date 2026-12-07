@@ -137,12 +137,23 @@ def manage(store: NewsStore, viewer: Viewer, action: str, *, subject: str | None
             return {"briefing": None, "note": "관심 목록이 비어 있습니다. 지켜볼 기업이나 주제를 먼저 추가해 주세요.", **_listing(conn, viewer.email)}
         latest = conn.execute("SELECT * FROM news_briefings WHERE owner = %s ORDER BY created_at DESC, id DESC LIMIT 1",
                               (viewer.email,)).fetchone()
-    if latest is None or refresh or now - latest["created_at"] > STALE_AFTER:
+    watcher = Watcher(viewer.email, viewer.name, tuple(sorted(viewer.groups)), viewer.clearance)
+    if viewer.can_write:  # the user's access as of now, for the scheduled briefings too
+        with store.connect() as conn:
+            conn.execute("UPDATE news_watches SET owner_name = %s, owner_groups = %s, owner_clearance = %s WHERE owner = %s",
+                         (viewer.name, list(watcher.groups), viewer.clearance, viewer.email))
+    # A briefing quotes the company's records the access it was made with allowed: another access (lowered since,
+    # or none recorded) gets a new one.
+    other_access = latest is not None and latest["content"].get("access") != _access(watcher)
+    if latest is None or refresh or other_access or now - latest["created_at"] > STALE_AFTER:
         if brief is None:
             return {"error": "브리핑을 만들 수 없습니다 (뉴스 파이프라인이 연결되지 않음)."}
-        watcher = Watcher(viewer.email, viewer.name, tuple(sorted(viewer.groups)), viewer.clearance)
         latest = build(store, watcher, "now", brief=brief, kg=kg, llm=llm, now=now)
     return {"briefing": _briefing_out(latest)}
+
+
+def _access(watcher: Watcher) -> dict[str, Any]:
+    return {"groups": sorted(watcher.groups), "clearance": watcher.clearance}
 
 
 def _add(store: NewsStore, viewer: Viewer, subject: str, *, kind: str, aliases: list[str], purpose: str, topics: list[str],
@@ -158,10 +169,15 @@ def _add(store: NewsStore, viewer: Viewer, subject: str, *, kind: str, aliases: 
         if kind == "company":
             known = entities.resolve(conn, subject)
             base = known or Entity.make(subject, aliases)
-            merged = Entity.make(base.name, [*base.aliases, *aliases], exclude=base.exclude, context=base.context,
-                                 ambiguous=base.ambiguous, id=base.id)
-            source = conn.execute("SELECT source FROM news_entities WHERE id = %s", (merged.id,)).fetchone()
-            entities.upsert(conn, merged, source=source["source"] if source else "watchlist")
+            source = conn.execute("SELECT source FROM news_entities WHERE id = %s", (base.id,)).fetchone()
+            if source is not None and source["source"] == "company_data":
+                # The company data's names are the system's: a user's (the model's) aliases do not change them for
+                # every other user, and a restart would only put the data's names back (and tag everything again).
+                merged = base
+            else:
+                merged = Entity.make(base.name, [*base.aliases, *aliases], exclude=base.exclude, context=base.context,
+                                     ambiguous=base.ambiguous, id=base.id)
+                entities.upsert(conn, merged, source="watchlist")
             entity_id = merged.id
         conn.execute(
             """INSERT INTO news_watches (owner, owner_name, owner_groups, owner_clearance, subject, entity_id, purpose, risk_topics, cadence)
@@ -307,7 +323,8 @@ def build(store: NewsStore, watcher: Watcher, cadence: str, *, brief: Brief, kg:
         subjects.append({"subject": w["subject"], "kind": "company" if w["entity_id"] else "topic", "purpose": w["purpose"],
                          "topics": topics, "risks": risks, "so_what": said, "so_what_refs": refs, "so_what_method": method,
                          "records": ctx, **({"error": result["error"]} if result.get("error") else {})})
-    content = {"owner_name": watcher.name, "cadence": cadence, "subjects": subjects, "citations": citations}
+    content = {"owner_name": watcher.name, "cadence": cadence, "subjects": subjects, "citations": citations,
+               "access": _access(watcher)}
     text = render(content, period_from, period_to)
     with store.connect() as conn:
         row = conn.execute(

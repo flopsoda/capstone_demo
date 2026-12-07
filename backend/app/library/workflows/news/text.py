@@ -34,7 +34,8 @@ def groups_of(words: list[str]) -> list[Group]:
 
 def required(n: int) -> int:
     """How many of a request's n word groups an article must match: all of one or two, one fewer from three on
-    ("K바이오 핵심인력 이탈" finds an article that says "K바이오 … 이탈" in other words)."""
+    ("K바이오 핵심인력 이탈" finds an article that says "K바이오 … 이탈" in other words). A group that names an entity is
+    not one to drop: store.search keeps only articles of a named entity."""
     return n if n <= 2 else n - 1
 
 

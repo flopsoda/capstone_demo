@@ -2,8 +2,9 @@
 that says "K바이오 … 연구책임자 2명이 경쟁사로 이직" — the keyword search (store.search) then needs only most of
 the words (text.required), each matched by any of its forms.
 
-    entity     a word that names a known entity (entities.py: company data, watched subjects) → that entity's
-               group: only the articles tagged with it count, so a namesake or a longer name never does
+    entity     a word, or a run of words ("SK 하이닉스", "Samsung Electronics"), that names a known entity (entities.py:
+               company data, watched subjects) → that entity's group: only the articles tagged with it count, so a
+               namesake or a longer name never does
     category   a word of a risk category's request vocabulary (labels.RISK_CATEGORY_KEYWORDS: 핵심인력, 이탈, 소송 …)
                → the words articles of that kind use (labels.ARTICLE_CUES: 이직, 퇴사, 사임 …); the words of one
                category make one group ("핵심인력 이탈" is one thing to find, not two)
@@ -66,7 +67,8 @@ def parse(text: str, words: list[str]) -> dict[str, list[str]]:
         keep = []
         for x in found if isinstance(found, list) else []:
             x = str(x).strip()
-            if 2 <= len(squeeze(x)) <= 20 and squeeze(x) != squeeze(w) and squeeze(x) not in {squeeze(k) for k in keep}:
+            # a part of the word itself ("반도체" for "가온반도체") is a broader word, whatever the model says
+            if 2 <= len(squeeze(x)) <= 20 and squeeze(x) not in squeeze(w) and squeeze(x) not in {squeeze(k) for k in keep}:
                 keep.append(x)
         out[w] = keep[:MAX_WORDS]
     return out
@@ -107,7 +109,17 @@ def query_groups(store: NewsStore, query: str, ask: Ask | None = None, *, now: d
     by_category: dict[str, int] = {}
     plain: list[str] = []
     with store.connect() as conn:
-        known = {t: entities.resolve(conn, t) for t in query_terms(query)}
+        index = {squeeze(a): e for e in entities.load(conn) for a in e.aliases}
+    words = query_terms(query)
+    known: dict[str, entities.Entity | None] = {}
+    i = 0
+    while i < len(words):  # the longest run of words from here that names an entity, else the word alone
+        for j in range(len(words), i, -1):
+            entity = index.get(squeeze("".join(words[i:j])))
+            if entity is not None or j == i + 1:
+                known.setdefault(" ".join(words[i:j]), entity)
+                i = j
+                break
     for t, entity in known.items():
         if entity is not None:
             if all(g.entity != entity.id for g in out):  # "뉴로엣지(NeuroEdge)" names one company once

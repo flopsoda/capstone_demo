@@ -70,6 +70,37 @@ def test_tagging_links_the_entitys_articles_and_search_finds_only_those(news_db)
     assert {h["id"] for h in news_db.search(expand.query_groups(news_db, "삼성전자"), since=NOW - timedelta(days=7))} == {"a1", "a4"}
 
 
+def test_tagging_misses_no_article_a_longer_run_saved_meanwhile(news_db, monkeypatch):
+    """A collection run stamps its articles with its start time; a request that tagged after it started must not have
+    moved the mark past them. And a batch boundary inside one run's articles (one `seen`) loses none of them."""
+    with news_db.connect() as conn:
+        entities.upsert(conn, Entity.make("가온반도체", []), source="watchlist")
+    assert entities.tag(news_db, window_days=30, now=NOW) == {"org:가온반도체": 0}  # a request at NOW: mark NOW
+    with news_db.connect() as conn:  # saved now by a run that started 5 minutes before the request
+        _article(conn, "late", "가온반도체 증설", days_ago=0)
+        conn.execute("UPDATE news_articles SET discovered_at = %s WHERE id = 'late'", (NOW - timedelta(minutes=5),))
+    assert entities.tag(news_db, window_days=30, now=NOW - timedelta(minutes=5)) == {"org:가온반도체": 1}
+    assert entities.tag(news_db, window_days=30, now=NOW + timedelta(minutes=1)) == {"org:가온반도체": 0}  # linked once
+    monkeypatch.setattr(entities, "TAG_BATCH", 2)
+    with news_db.connect() as conn:
+        for i in range(5):
+            _article(conn, f"run{i}", f"가온반도체 소식 {i}", days_ago=0)
+        conn.execute("UPDATE news_articles SET discovered_at = %s WHERE id LIKE 'run%%'", (NOW + timedelta(minutes=2),))
+    assert entities.tag(news_db, window_days=30, now=NOW + timedelta(minutes=3)) == {"org:가온반도체": 5}
+
+
+def test_a_company_named_in_several_words_is_its_entity_and_must_be_in_the_article(news_db):
+    with news_db.connect() as conn:
+        _article(conn, "g1", "가온반도체 청주 공장 증설", "")
+        _article(conn, "g2", "나래전자 청주 공장 증설", "")  # most of the words, another company
+        entities.upsert(conn, Entity.make("가온반도체", ["GaOn Semi"]), source="watchlist")
+    entities.tag(news_db, window_days=30, now=NOW)
+    assert expand.query_groups(news_db, "GaOn Semi 증설")[0].entity == "org:가온반도체"  # two words, one company
+    groups = expand.query_groups(news_db, "가온반도체 청주 증설")
+    hits = news_db.search(groups, since=NOW - timedelta(days=7), min_match=required(len(groups)))
+    assert [h["id"] for h in hits] == ["g1"]
+
+
 def test_most_of_the_words_are_enough_and_the_best_match_comes_first(news_db):
     with news_db.connect() as conn:
         _article(conn, "b1", "가온반도체 청주 공장 증설", "")
@@ -93,8 +124,8 @@ def test_risk_words_and_the_models_words_widen_a_query(news_db):
         asked.append(user)
         return json.dumps({"가온반도체": ["GaOn Semi", "가온 반도체", "반도체"]}, ensure_ascii=False)
 
-    assert expand.query_groups(news_db, "가온반도체 증설", ask, now=NOW)[0].words == ("가온반도체", "GaOn Semi", "반도체")
-    assert expand.query_groups(news_db, "가온반도체 증설", ask, now=NOW)[0].words[1] == "GaOn Semi"
+    # "가온 반도체" is the word itself, "반도체" a part of it (a broader word): neither is another form of it
+    assert expand.query_groups(news_db, "가온반도체 증설", ask, now=NOW)[0].words == ("가온반도체", "GaOn Semi")
     assert len(asked) == 1  # kept: the same query never asks twice
 
     def broken(system, user):
