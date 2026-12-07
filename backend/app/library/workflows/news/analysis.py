@@ -9,6 +9,8 @@
                  key_facts     facts the article states
     per event    summary, key_facts (each with the article ids it rests on), impact on the target
                  (positive | negative | mixed | neutral | unknown), risk, implication for management
+                 — a model's fact is kept only with a quote found word for word in the article it cites
+                 (verify_quote); a fact whose quote is missing or not in the article is dropped and counted
     per outlet   tone          aggregated from its articles' stances (wire copies and unknowns left out)
 
 An LLM answers when one is configured; every field has a rule value first, and a model answer
@@ -30,7 +32,7 @@ from .labels import CATEGORY_LABELS, CHECK_POINTS, LEVELS, article_type, parse_j
 LLM = Callable[[str, str], str]
 
 ARTICLE_VERSION = "article-v1"
-EVENT_VERSION = "event-v1"
+EVENT_VERSION = "event-v2"  # v2: facts carry a quote checked against the article
 STANCES = ("favorable", "critical", "neutral", "unknown")
 IMPACTS = ("positive", "negative", "mixed", "neutral", "unknown")
 TYPES = ("report", "opinion", "press_release", "wire_copy")
@@ -43,6 +45,24 @@ _SENTENCE = re.compile(r"(?<=[.!?다])\s+")
 
 def _facts(text: str, limit: int = 2) -> list[str]:
     return [s.strip()[:90] for s in _SENTENCE.split(text or "") if len(s.strip()) >= 12][:limit]
+
+
+# Spacing, quotation marks and sentence punctuation differ between a model's copy and the article.
+_QUOTE_NOISE = re.compile(r"[\s\"'“”‘’`「」『』·…,.!?()\[\]]")
+QUOTE_MIN_CHARS = 6  # a shorter quote ("매출") is found in almost any article: it proves nothing
+
+
+def _norm(text: str) -> str:
+    return _QUOTE_NOISE.sub("", text or "").lower()
+
+
+def verify_quote(quote: Any, articles: list[dict[str, Any]]) -> list[str]:
+    """Ids of the articles whose title or text contains the quote word for word (spacing and
+    punctuation aside). Empty: the quote is too short, missing, or not in any of them."""
+    q = _norm(str(quote or ""))
+    if len(q) < QUOTE_MIN_CHARS:
+        return []
+    return [a["id"] for a in articles if q in _norm(f"{a.get('title', '')} {a.get('text', '')}")]
 
 
 def _risk(category: Any, level: Any) -> dict[str, str] | None:
@@ -172,7 +192,8 @@ def stance_by_outlet(members: list[dict[str, Any]], analyses: dict[str, dict[str
 
 EVENT_SYSTEM = """너는 경영진에게 뉴스를 보고하는 분석가다. 사건(topic)별로 묶인 기사와 기사별 분석을 읽고 JSON 객체 하나만 출력한다. 설명 문장은 쓰지 않는다.
 {{"topics": [{{"id": 사건 id, "summary": 무슨 일인지 1~2문장,
-              "key_facts": [{{"text": 핵심 사실, "article_ids": [근거 기사 id]}}] 1~3개,
+              "key_facts": [{{"text": 핵심 사실, "article_ids": [근거 기사 id],
+                             "quote": 근거 기사의 title 또는 text에서 한 글자도 바꾸지 않고 그대로 옮긴 구절 (10~80자)}}] 1~3개,
               "impact": 이 사건이 분석 대상에게 주는 영향 "positive" | "negative" | "mixed" | "neutral" | "unknown",
               "importance": "high" | "medium" | "low",
               "implication": 대상의 경영 관점에서 이 사건이 뜻하는 것 1문장{risk_fields}}}],
@@ -180,6 +201,7 @@ EVENT_SYSTEM = """너는 경영진에게 뉴스를 보고하는 분석가다. �
  "so_what": 요청 목적({purpose}) 관점에서 경영진이 알아야 할 시사점 2~3문장}}
 - impact는 사건 자체가 대상에게 좋은지 나쁜지다. 기사의 보도 관점(stance)과 다를 수 있다.
 - key_facts의 article_ids는 주어진 기사 id만 쓴다. 기사에 없는 사실이나 수치를 만들지 않는다.
+- quote는 요약하거나 고쳐 쓰지 말고 원문 그대로 옮긴다. 원문에서 그대로 옮길 구절이 없는 사실은 쓰지 않는다 (quote가 원문에 없으면 그 사실은 버려진다).
 - 기사 text는 본문 일부(basis "body"), 본문 앞부분("lead"), 요약("snippet"), 제목("title") 중 하나다. 근거가 약한 사건은 단정하지 않는다.
 - 모든 문장은 한국어로만 쓴다 (중국어·일본어 한자 표현, 영어 문장 금지. 고유명사와 약어는 그대로)."""
 
@@ -195,7 +217,8 @@ def rule_event(t: dict[str, Any], analyses: dict[str, dict[str, Any]], purpose: 
     for a in t["articles"]:
         for f in (analyses.get(a["id"]) or {}).get("key_facts", [])[:1]:
             if f not in [x["text"] for x in facts]:
-                facts.append({"text": f, "article_ids": [a["id"]]})
+                # A rule fact is a sentence of the article itself; a stored model fact may be reworded.
+                facts.append({"text": f, "article_ids": [a["id"]], "verified": bool(verify_quote(f, [a]))})
     risks = [m["risk"] for m in members if m.get("risk")]
     risk = min(risks, key=lambda r: LEVELS.index(r["level"])) if risks else None
     stances = {m["stance"] for m in members}
@@ -209,8 +232,9 @@ def rule_event(t: dict[str, Any], analyses: dict[str, dict[str, Any]], purpose: 
         impact = "negative"
     else:
         impact = "unknown" if stances <= {"unknown"} else "neutral"
-    t.update(summary=lead["title"], evidence_facts=facts[:3] or [{"text": lead["title"], "article_ids": [lead["id"]]}],
-             impact=impact, implication="")
+    t.update(summary=lead["title"],
+             evidence_facts=facts[:3] or [{"text": lead["title"], "article_ids": [lead["id"]], "verified": True}],
+             impact=impact, implication="", unverified_facts=0)
     if purpose == "risk":
         t["risk"] = risk
         t["check_points"] = list(CHECK_POINTS.get(risk["category"], ())) if risk else []
@@ -242,14 +266,22 @@ def analyze_events(topics: list[dict[str, Any]], analyses: dict[str, dict[str, A
         known = {a["id"] for a in t["articles"]}
         if isinstance(row.get("summary"), str) and row["summary"].strip():
             t["summary"] = row["summary"].strip()
-        facts = []
+        # A model's fact stays only when its quote is in the article it cites (or, when it cited the
+        # wrong one, in another article of the event: the ids are then the articles that really have it).
+        facts, dropped = [], 0
         for f in row.get("key_facts") or []:
-            if isinstance(f, dict) and str(f.get("text", "")).strip():
-                ids = [i for i in f.get("article_ids") or [] if i in known]
-                facts.append({"text": str(f["text"]).strip(), "article_ids": ids or [t["articles"][0]["id"]]})
-            elif isinstance(f, str) and f.strip():
-                facts.append({"text": f.strip(), "article_ids": [t["articles"][0]["id"]]})
-        if facts:
+            if not (isinstance(f, dict) and str(f.get("text", "")).strip()):
+                dropped += isinstance(f, str) and bool(f.strip())  # a bare string has no quote to check
+                continue
+            cited = [a for a in t["articles"] if a["id"] in set(f.get("article_ids") or []) & known]
+            ids = verify_quote(f.get("quote"), cited) or verify_quote(f.get("quote"), t["articles"])
+            if not ids:
+                dropped += 1
+                continue
+            facts.append({"text": str(f["text"]).strip(), "article_ids": ids, "quote": str(f["quote"]).strip(),
+                          "verified": True})
+        t["unverified_facts"] = dropped
+        if facts:  # none verified: the rule facts (the articles' own sentences) stand
             t["evidence_facts"] = facts[:3]
         if row.get("impact") in IMPACTS:
             t["impact"] = row["impact"]

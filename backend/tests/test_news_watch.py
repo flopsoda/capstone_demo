@@ -1,5 +1,5 @@
 """Watchlists and the briefings made for them (news_watch.py): the list is the user's own, a company is watched as an
-entity, a briefing numbers its sources and ties the news to the company's records (KG) with refs it was given, the job
+entity, a briefing numbers its sources (and says when one outlet alone reports a story) and ties the news to the company's records (KG) with refs it was given, the job
 makes each user's daily / weekly briefing once. The news itself comes from a fake `brief` here, except the last test
 (the real news briefing workflow over K Electronics' registered articles)."""
 
@@ -28,9 +28,11 @@ def fake_brief(calls=None):
             return {"topics": [], "so_what": ""}
         return {"so_what": "공급 다변화가 과제다.", "topics": [
             {"summary": f"{watch['subject']} 최대 고객 공급계약 중단", "impact": "negative", "importance": 80,
-             "key_facts": ["매출 46% 고객"], "articles": [article("a1", "공급계약 중단"), article("a2", "공급 중단 후속", "모의경제")]},
+             "key_facts": ["매출 46% 고객"], "articles": [article("a1", "공급계약 중단"), article("a2", "공급 중단 후속", "모의경제")],
+             "verification": {"status": "confirmed", "label": "확인됨 (독립 보도 2곳)"}},
             {"summary": f"{watch['subject']} 신공장 착공", "impact": "positive", "importance": 50, "key_facts": [],
-             "articles": [article("a1", "공급계약 중단")]},  # the same source again: the same number
+             "articles": [article("a1", "공급계약 중단")],  # the same source again: the same number
+             "verification": {"status": "single_source", "label": "단독 보도"}},
         ], "company_risk": {"risks": [
             {"label": "고객 집중도", "level": "HIGH", "headline": "공급계약 중단", "trend": "확대",  # a topic above reports it
              "source": {"id": "a1", "date": "2026-11-17", "name": "가상일보"}},
@@ -97,6 +99,7 @@ def test_a_briefing_numbers_its_sources_and_names_the_records_it_relates_to(news
     text = row["text"]
     assert "[뉴로엣지]" in text and "- 리스크 핵심인력 중간: CTO 사임 — 단일 보도 [3]" in text
     assert "뉴로엣지 최대 고객 공급계약 중단 (부정) [1][2]" in text and "[조용한주제]\n- 이 기간에 새 소식이 없습니다." in text
+    assert "뉴로엣지 신공장 착공 (긍정, 단독 보도) [1]" in text  # one outlet only: said so (news_briefing.verification)
     assert "[1] 가상일보 2026-11-17 「공급계약 중단」 https://t.example/a1" in text
     assert "**" not in text and "#" not in text  # plain text for the chat and mail
 

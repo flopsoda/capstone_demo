@@ -128,6 +128,21 @@ def evidence(topic: list[Article]) -> dict[str, int]:
     return out
 
 
+CONFIRMED_OUTLETS = 2  # independent outlets (wire copies counted once) for a story to count as confirmed
+
+
+def verification(t: dict[str, Any]) -> dict[str, Any]:
+    """How far the event is confirmed: by more than one independent outlet, or one outlet only —
+    and how many of its facts were checked against the articles (analysis.verify_quote)."""
+    n = t["independent_outlet_count"]
+    confirmed = n >= CONFIRMED_OUTLETS
+    return {"status": "confirmed" if confirmed else "single_source",
+            "label": f"확인됨 (독립 보도 {n}곳)" if confirmed else "단독 보도",
+            "independent_outlets": n,
+            "verified_facts": sum(1 for f in t["evidence_facts"] if f.get("verified")),
+            "unverified_facts": t.get("unverified_facts", 0)}
+
+
 def adjusted_importance(t: dict[str, Any]) -> float:
     """The filter's score, then what the content says: the model's own rating and, for
     purpose="risk", a high risk. A positive/neutral topic is not pushed up by its risk label."""
@@ -199,6 +214,7 @@ def brief(articles: list[Article], assignment: dict[str, str], query: str, *, pu
         t["importance"] = adjusted_importance(t)
         t["sentiment"] = analysis.SENTIMENT_OF_IMPACT[t["impact"]]
         t["key_facts"] = [f["text"] for f in t["evidence_facts"]]
+        t["verification"] = verification(t)
         t["stance_by_outlet"], t["divergent_coverage"] = analysis.stance_by_outlet(t["articles"], analyses)
         t["timeline"] = [{"date": a["date"], "outlet": a["outlet"], "title": a["title"]}
                          for a in sorted(t["articles"], key=lambda a: a["date"])]

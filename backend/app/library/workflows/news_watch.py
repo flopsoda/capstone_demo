@@ -182,7 +182,7 @@ def _add(store: NewsStore, viewer: Viewer, subject: str, *, kind: str, aliases: 
 # ── one briefing ─────────────────────────────────────────────────────────────
 
 SO_WHAT_SYSTEM = ("너는 경영진의 아침 뉴스 브리핑에서 '우리에게 어떤 의미인가'를 쓰는 분석가다. 주어진 새 소식과 회사 기록에 있는 것만 "
-                  "근거로 쓰고, 설명 없이 JSON 객체 하나만 출력한다.")
+                  "근거로 쓰고, 단독 보도인 소식은 단정하지 않으며(\"~라고 보도됐다\"), 설명 없이 JSON 객체 하나만 출력한다.")
 
 
 def kg_context(kg: Any, viewer: Viewer, subject: str, name: str | None) -> dict[str, list[dict[str, Any]]]:
@@ -234,8 +234,8 @@ def so_what(subject: str, topics: list[dict[str, Any]], ctx: dict[str, list[dict
     refs = {d["ref"] for d in ctx["decisions"]}
     allowed = {n for t in topics for n in t["cites"]}
     if llm and topics:
-        news = [f"{_cites(t['cites'])} {t['summary']} (영향: {t['impact']})" + (f" 사실: {'; '.join(t['facts'])}" if t["facts"] else "")
-                for t in topics]
+        news = [f"{_cites(t['cites'])} {t['summary']} (영향: {t['impact']}{', 단독 보도' if t.get('single_source') else ''})"
+                + (f" 사실: {'; '.join(t['facts'])}" if t["facts"] else "") for t in topics]
         user = (f"관심 대상: {subject}\n새 소식:\n" + "\n".join(news) + "\n\n회사 기록 (지식 그래프):\n"
                 + ("\n".join(_context_lines(ctx)) or "- (없음)") + "\n\n"
                 '답 형식: {"so_what": "1~2문장. 새 소식이 회사 기록의 어느 결정 · 전제 · 관계에 닿는지 쓰고 근거 [번호]와 결정 ref를 문장 안에 단다. '
@@ -289,6 +289,8 @@ def build(store: NewsStore, watcher: Watcher, cadence: str, *, brief: Brief, kg:
             topics.append({"summary": t.get("summary", ""), "impact": t.get("impact") or t.get("sentiment") or "neutral",
                            "importance": t.get("importance"), "facts": (t.get("key_facts") or [])[:2],
                            **({"risk": f"{t['risk']['label']} {LEVEL_LABEL.get(t['risk']['level'], t['risk']['level'])}"} if t.get("risk") else {}),
+                           # One independent outlet only (news_briefing.verification): the briefing says so, as the Skill does.
+                           **({"single_source": True} if (t.get("verification") or {}).get("status") == "single_source" else {}),
                            "cites": [cite(a) for a in (t.get("articles") or [])[:SOURCES_PER_TOPIC]]})
         # The company's risks that no topic above already reports (a topic carries the story, with its risk label).
         shown = {n for t in topics for n in t["cites"]}
@@ -335,7 +337,8 @@ def render(content: dict[str, Any], period_from: datetime, period_to: datetime) 
             continue
         for tp in s["topics"]:
             risk = f", 리스크 {tp['risk']}" if tp.get("risk") else ""
-            lines.append(f"- {tp['summary']} ({IMPACT_LABEL.get(tp['impact'], tp['impact'])}{risk}) {_cites(tp['cites'])}")
+            sole = ", 단독 보도" if tp.get("single_source") else ""
+            lines.append(f"- {tp['summary']} ({IMPACT_LABEL.get(tp['impact'], tp['impact'])}{risk}{sole}) {_cites(tp['cites'])}")
         for r in s["risks"]:
             lines.append(f"- 리스크 {r['label']} {LEVEL_LABEL.get(r['level'], r['level'])}: {r['headline']}"
                          + (f" — {r['trend']}" if r.get("trend") else "") + f" {_cites(r['cites'])}")

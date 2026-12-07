@@ -22,6 +22,9 @@ NEWS_BRIEFING = Skill(
 - Tool 결과에 없는 내용은 답하지 않는다. topics가 비어 있고 company_risk에도 리스크가 없으면 해당 기간 기사가 없다고 말한다. error가 있으면 그 내용을 그대로 알린다.
 - coverage.status가 "low"면 수집된 기사가 적어 결과가 제한적이라고 한 줄로 밝힌다. 기사마다 content_level(full·partial = 본문, snippet = 요약, title = 제목만)이
   있으니, 본문 없이 요약·제목만 있는 기사에 기댄 내용은 단정하지 않는다.
+- 확인 상태: 주제마다 verification이 있다. status가 "single_source"인 주제는 "단독 보도"라고 밝히고 단정하지 않는다
+  ("~라고 보도됐다"). "confirmed"면 "독립 보도 n곳에서 확인"을 붙인다. evidence_facts 중 verified가 false인 사실은
+  "(원문 대조 안 됨)"을 붙인다. 원문과 대조되지 않아 버려진 사실(unverified_facts)은 전하지 않는다.
 - 결과에 company_risk가 있으면(기업의 리스크 점검) 최종 응답 형식 (순서 고정):
   1) 리스크 항목별로 한 단락씩 — 리스크 종류와 수준(높음/중간/낮음, Tool이 준 값 그대로), 근거가 되는 사실(기사 날짜 포함), 보도 흐름.
      후속 보도가 여러 건이면(report_count > 1) timeline의 흐름과 trend(확대/완화/지속)를 한 문장으로, 여러 매체가 보도했으면(outlet_count) 몇 곳인지,
