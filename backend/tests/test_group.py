@@ -78,10 +78,9 @@ def test_group_registry_content():
         "update_action_item": ("tool", {"meeting"}),
         "run_meeting_schedule": ("tool", {"meeting"}),
         "manage_mail_outbox": ("tool", {"meeting"}),
-        "external_risk_analysis": ("skill", {"news"}),
         "news_briefing": ("skill", {"news"}),
         "run_news_briefing": ("tool", {"news"}),
-        "run_company_risk_news_analysis": ("tool", {"news"}),
+        "manage_news_watchlist": ("tool", {"news"}),
         "mna_feasibility_review": ("skill", {"advisory"}),
         "run_mna_review": ("tool", {"advisory"}),
         "enterprise_knowledge": ("skill", {"advisory"}),
@@ -133,9 +132,10 @@ def test_group_tools_read_group_data_not_k_data(meeting_db, news_db):
     k = k_meet.invoke({"query": "그룹 투자심의 사전회의 결정사항", "topics": ["투자심의"]})
     assert g["meetings"][0]["title"] == "그룹 투자심의위원회 사전회의"
     assert "그룹 투자심의위원회 사전회의" not in [m["title"] for m in k["meetings"]]  # not in K's store
-    g_news = group_registry.get_capability("run_company_risk_news_analysis").impl
-    assert g_news.invoke({"query": "리스크", "company": "K바이오"})["matched"] == 1
-    assert g_news.invoke({"query": "리스크", "company": "뉴로엣지"})["matched"] == 0  # K's domain, not in the Group store
+    g_news = group_registry.get_capability("run_news_briefing").impl
+    risk = {"query": "리스크", "purpose": "risk"}
+    assert g_news.invoke({**risk, "company": "K바이오"})["company_risk"]["matched"] == 1
+    assert g_news.invoke({**risk, "company": "뉴로엣지"})["company_risk"]["matched"] == 0  # K's domain, not in the Group store
     g_adv = group_registry.get_capability("run_mna_review").impl
     assert g_adv.invoke({"query": "인수 검토", "company": "브라이트셀"})["found"] is True
     assert g_adv.invoke({"query": "인수 검토", "company": "뉴로엣지"})["found"] is False
@@ -258,12 +258,12 @@ def test_group_super_skips_a_specialist_the_user_may_not_use(scripted):
 
 def test_group_specialist_direct_chat_endpoints(scripted, news_db):
     scripted([
-        _call("run_company_risk_news_analysis", 1, query="K바이오 리스크", company="K바이오"),
+        _call("run_news_briefing", 1, query="K바이오 리스크", company="K바이오", purpose="risk"),
         AIMessage("K바이오: 핵심 연구인력 이탈 리스크 HIGH"),
     ])
     events = _stream(TestClient(group_app), "/api/agents/news/run", "K바이오 관련 리스크 알려줘.")
     assert [e["type"] for e in events] == ["agent_start", "tool_start", "tool_end", "agent_end", "done"]
-    assert events[2]["result"]["risks"][0]["category"] == "key_personnel"
+    assert events[2]["result"]["company_risk"]["risks"][0]["category"] == "key_personnel"
     assert events[0]["system"] == "group" and events[0]["origin"] == "direct"
 
 

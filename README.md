@@ -15,7 +15,7 @@ NeuroEdge M&A 데모의 Step 1~8이 전부 실제 Agent 실행입니다 (Step은
 Step 1  REAL   회장 요청 접수                         Group UI → Group backend (:8001)
 Step 2  REAL   A2A 요청 (Group Super → K Super)       Group Super의 Tool이 K backend(:8000) /api/a2a/run 호출, 요청문은 LLM이 작성
 Step 3  REAL   K Super → Meeting Agent → run_meeting_context_retrieval
-Step 4  REAL   K Super → News Agent → run_company_risk_news_analysis     (같은 K Super 실행 안에서 순차 위임)
+Step 4  REAL   K Super → News Agent → run_news_briefing(company, purpose="risk")   (같은 K Super 실행 안에서 순차 위임)
 Step 5  REAL   K Super → Advisory Agent → (KG · 미팅 · 뉴스 직접 조회) → run_mna_review → record_advisory_opinion (판단 · 보고서 참조)
 Step 6  REAL   K Super 종합                                              (Tool 호출 없이 최종 검토 결과 → agent_end)
 Step 7  REAL   A2A 응답                                                  K의 최종 응답 텍스트만 Group Super에게 전달
@@ -73,10 +73,10 @@ cd backend
 python3.13 -m venv .venv && .venv/bin/pip install -e ".[dev]"
 cp .env.example .env            # OLLAMA_API_KEY 입력 (https://ollama.com/settings/keys), MEETINGS_DATABASE_URL 입력
 ollama pull embeddinggemma      # 뉴스 의미 검색 (로컬 Ollama; Ollama Cloud는 임베딩을 제공하지 않음)
-.venv/bin/uvicorn app.main:app --port 8000 --reload
+.venv/bin/uvicorn app.main:app --port 8000 --reload --reload-include '*.md'
 
 # 1b) Python backend — Group system (별도 터미널, 같은 venv/.env). Group Super가 K에 A2A로 요청한다
-.venv/bin/uvicorn app.systems.group.app:app --port 8001 --reload
+.venv/bin/uvicorn app.systems.group.app:app --port 8001 --reload --reload-include '*.md'
 
 # 2) React frontend
 npm install
@@ -99,7 +99,7 @@ robots.txt를 지키고 차단 · 로그인 · 봇 확인 페이지는 우회하
 
 ```bash
 .venv/bin/python -m app.library.workflows.news.collect --schema kelec_news               # K전자 저장소에 한 번
-.venv/bin/python -m app.library.workflows.news.collect --schema grp_news --watch 30      # 그룹 저장소에 30분마다
+.venv/bin/python -m app.library.workflows.news.collect --schema grp_news --schema kelec_news --watch 30   # 두 저장소에 30분마다
 .venv/bin/python -m app.library.workflows.news.collect --schema kelec_news --embed-only   # 수집 없이 임베딩이 없는 기사만 (처음 한 번 권장)
 ```
 Enterprise KG (경영자문 Agent의 `query_enterprise_kg`): system마다 회의 저장소 · 뉴스 저장소로 기업 · 인물 · 회의 · 결정 · 전제 · 할 일 · 뉴스 사건과
@@ -227,10 +227,11 @@ backend/
       principal.py                   gateway가 서명한 principal_token(HS256) 검증 — PRINCIPAL_SIGNING_KEY가 있으면 서명된 사용자만 믿음
       api.py                         NDJSON 스트리밍 helper · run_identity(요청 → principal, 거부면 401) · SSE 관찰 채널 helper · lifespan(on_start: system의 배경 작업)
       memory.py                      Super Agent 대화 기억의 계약(ConversationMemory: applies · recall · remember, Recall) — 저장소는 라이브러리, run_super가 direct 호출 앞뒤로 부름
+      souls.py                       load_soul(): systems/<system>/agents/<이름>.py의 SOUL 파일 systems/<system>/souls/<이름>.md(정체성 · 역할 · 출력 규칙)를 읽음. 없거나 비거나 UTF-8이 아니면 시작할 때 실패 (BOM · CRLF 허용)
       a2a.py                         A2A client 메커니즘: 상대 system의 A2A 표면에 요청(+ principal · 토큰)을 보내고 최종 응답을 받음 (lifecycle은 observe 콜백으로)
     library/                         공용 Capability 라이브러리 (system을 import하지 않음)
-      skills/                        specialist_delegation, meeting_context_analysis, meeting_minutes_writing, meeting_follow_up, inbound_task_requests, external_risk_analysis, mna_feasibility_review, enterprise_knowledge (Skill 본문)
-      tools/                         run_company_risk_news_analysis, run_mna_review — make_<tool>(path) factory; query_enterprise_kg — make_query_enterprise_kg(KG_STORE);
+      skills/                        specialist_delegation, meeting_context_analysis, meeting_minutes_writing, meeting_follow_up, inbound_task_requests, news_briefing, mna_feasibility_review, enterprise_knowledge (Skill 본문)
+      tools/                         run_news_briefing — make_run_news_briefing(store); manage_news_watchlist — make_news_watch(store, kg); run_mna_review — make_<tool>(path) factory; query_enterprise_kg — make_query_enterprise_kg(KG_STORE);
                                      run_meeting_context_retrieval, save_meeting_minutes, run_action_item_tracking, update_action_item, run_meeting_schedule,
                                      manage_mail_outbox, run_task_requests — make_<tool>(store) factory;
                                      correct_transcript — make_transcript_correction(store, glossary, agent): 회의 Agent 앞의 녹음 변환본 교정 + 다시 교정하는 Tool;
@@ -249,20 +250,22 @@ backend/
         outbox.py                    메일 발송함: 회의록 · 업무 배정 · 회의 안내 · 기한 알림 생성, 주소 자동 탐색(로그인 이메일 → 임직원 연락처), 자동 SMTP 발송, 재발송 · 취소 · 주소 정정
         mail_actions.py              메일로 진행 보고: 업무 배정 · 기한 알림 메일의 완료 · 진행 중 · 막힘 버튼(서명된 30일 링크, 로그인 없음) → /api/mail-action
         directory.py                 메일 받는 사람의 등록 이메일 조회 (gateway 내부 API)
-        jobs.py                      배경 작업: 메일 발송(매분) · 기한 알림 · 주소 재조회 · 만료 transcript 삭제(매일) · 결정 감시(10분마다 새 기사) · KG 동기화(10분마다)
+        jobs.py                      배경 작업: 메일 발송(매분) · 기한 알림 · 주소 재조회 · 만료 transcript 삭제(매일) · 결정 감시(10분마다 새 기사) · KG 동기화(10분마다) · 관심 목록 브리핑(10분마다 확인)
+        news_watch.py                관심 목록(사용자별 기업 · 주제)과 일간 · 주간 브리핑: 출처 번호, KG의 결정 · 전제와 잇는 So-What, 저장 · 배경 작업
         decision_watch.py            결정의 전제 · 조건 감시: 새 기사 × 전제 → broken | at_risk 판정(chat model) · 알림 메일, 결정 검토(금액 비교 · 재검토 회의안)
         subjects.py                  회의 주제: Agent가 준 이름 · 이어지는 회의 · 회의명 단어로 정함, 주제 없는 이전 회의 채우기
         meeting_control.py           회의 관제: 주제별 상태 · 회의 목록(진행 중 · 예정 · 완료) · 담당자별 할 일 · 날짜별 활동 (desk `control`)
         task_requests.py             다른 system의 A2A 업무 요청: submit(A2A) → accept | reject(확정 권한자) → Action Item
         action_items.py              Action Item 진행 조회(지연 순, 상태별 건수) · 갱신(이력 기록)
         meeting_schedule.py          회의 일정 조회 · 예약 전 점검(draft: 빠진 것 · 애매한 이름 · 겹침, 지난 회의로 채우기) · 예약(이전 회의의 보류 안건 · 미결 쟁점 이월) · 변경 · 취소 (참석자 안내 메일 생성)
-        company_risk_news_analysis.py 리스크 view: 저장소에서 찾은 기업 기사의 리스크(category 필터)를 영속 사건 단위 사안으로 묶음
+        company_risk_news_analysis.py 기업 리스크 view(run_news_briefing의 company_risk): 기업 기사의 리스크(category 필터)를 영속 사건 단위 사안으로 묶음
         news_briefing.py             브리핑 view: gather → 사건별 중요도 · 기사별/사건별 분석 → 결과
         news/                        뉴스 파이프라인(Tool · 주기 수집 공용): feeds.py(언론사 RSS/Atom/뉴스 sitemap, feeds.json)
                                      · fetch.py(robots.txt · 시간 제한 · 차단 감지) · extract.py(trafilatura 본문 + 정제 + content_level)
                                      · store.py(NewsStore: system별 schema, sql/NNN_*.sql 버전 관리, KG용 조회) · pipeline.py(ingest · gather)
                                      · cluster.py(중복 · 전재 · 영속 사건 배정) · analysis.py(기사별 보도 관점 · 리스크, 사건 영향 · 근거 · 시사점, 매체별 논조)
-                                     · labels.py(리스크 분류 · 확인 사항 · 규칙) · text.py · collect.py(주기 수집 CLI)
+                                     · labels.py(리스크 분류 · 확인 사항 · 규칙) · text.py(질의어 · 낱말 묶음) · collect.py(주기 수집 CLI, 여러 schema)
+                                     · entities.py(기업 엔티티 · 이름 규칙 태깅) · expand.py(질의의 다른 표기: 엔티티 · 리스크 낱말 · 모델) · sql/004
                                      · seed.py(system의 data/news.json → 기사 · 사건 · 분석 · 언급 초기 등록, 고정 키 upsert)
                                      · embed.py(로컬 Ollama 임베딩, 실패 시 키워드 검색으로 fallback) · sql/003(pgvector 임베딩 테이블)
         memory/                      Super Agent 대화 기억: memory.py(SuperAgentMemory: 요청 분리 · 청크 · 의미+낱말 검색 · 주입 문단) · store.py(mem_* 테이블, pgvector · pg_trgm)
@@ -278,7 +281,8 @@ backend/
         app.py                       FastAPI: /api/health, /api/agents/{group-super,meeting,news,advisory}/run (직접 채팅; NDJSON 스트림), /api/events (SSE)
         registry.py                  Group의 CAPABILITIES (24개): group_super ← subsidiary_review · specialist_delegation · request_k_electronics_review · delegate_to_*;
                                      meeting / news / advisory ← 라이브러리 Skill + Group 데이터 · 회의 저장소(schema grp)에 바인딩한 Tool
-        agents/group_super.py        그룹 슈퍼에이전트: AGENT_ID · IDENTITY + Registry (Super core). 자기 Specialist 위임과 K전자 A2A 중 선택은 모델 판단
+        souls/*.md                   그룹 Agent 4개의 SOUL 파일 (누구인지 · 역할 · 출력 규칙). system prompt 맨 앞에 그대로 들어감
+        agents/group_super.py        그룹 슈퍼에이전트: AGENT_ID · IDENTITY(souls/group_super.md) + Registry (Super core). 자기 Specialist 위임과 K전자 A2A 중 선택은 모델 판단
         agents/{meeting,news,advisory}.py  그룹 전문 Agent: 같은 Specialist core · 같은 Skill, Group 데이터
         skills/subsidiary_review.py  계열사 검토 요청(A2A)과 그룹 판단 지침
         tools/delegate_to_*.py       Group Super → 그룹 전문 Agent 위임 Tool (라이브러리 factory + Group 전용 설명)
@@ -289,10 +293,11 @@ backend/
       k_electronics/                 K Electronics agent system (SYSTEM = "k_electronics", DATA_DIR)
         app.py                       FastAPI: /api/health, /api/a2a/run (A2A 수신), /api/agents/{k-super,meeting,news,advisory}/run (직접 채팅; NDJSON 스트림), /api/events (SSE 관찰 채널)
         registry.py                  이 system의 CAPABILITIES와 allowed_agents (권한의 source of truth), skills_for / tools_for
+        souls/*.md                   K전자 Agent 4개의 SOUL 파일 (agents/의 모듈 이름과 같음)
         agents/
           k_super.py                 K전자 슈퍼에이전트: AGENT_ID · IDENTITY + Registry 위임 Tool (Super core)
           meeting.py                 미팅 에이전트: AGENT_ID · IDENTITY + Registry Skill 4개 / Tool 7개(회의 조회 · 회의록 저장 · 진행 조회 · 진행 갱신 · 일정 · 메일 발송함 · 업무 요청)
-          news.py                    뉴스 에이전트: AGENT_ID · IDENTITY + Registry Skill/Tool(run_company_risk_news_analysis)
+          news.py                    뉴스 에이전트: AGENT_ID · IDENTITY + Registry Skill/Tool(run_news_briefing · manage_news_watchlist)
           advisory.py                경영자문 에이전트: AGENT_ID · IDENTITY + Registry Skill/Tool(KG · run_mna_review · 판단 기록 · 이전 판단 조회 · 미팅/뉴스 조회 위임)
         tools/
           delegate_to_*.py           K Super → 미팅 / 뉴스 / 경영자문 위임 Tool (라이브러리 factory + K 설명; delegation_start/end 발행, 최종 응답만 반환, 사용자가 쓸 수 없는 Agent면 delegation_skipped)
@@ -301,8 +306,8 @@ backend/
         data/news.json               뉴스 저장소 초기 데이터 (가상 기사 8건: 매체 도메인, 기사별 사건 키, 리스크 · 핵심 사실 분석 포함)
         data/companies.json          인수 대상 기업 합성 데이터룸 (NeuroEdge 사업계획 · DCF 가정 · 재무상태 · 고객 · 계약 · 특허 · 인력 · 통합비용, 기준일 2026-11-10)
   tests/                             test_workflow.py · test_meeting_records.py · test_meeting_delivery.py (회의 저장소 필요: conftest.py의 meeting_db) · test_news_workflow.py
-                                     · test_news_briefing.py · test_news_pipeline.py · test_news_live.py (뉴스 저장소: conftest.py의 news_db, 가짜 웹)
-                                     · test_capabilities.py · test_k_super.py · test_k_app.py · test_events.py · test_group.py · test_group_workflows.py
+                                     · test_news_briefing.py · test_news_pipeline.py · test_news_live.py · test_news_entities.py · test_news_watch.py (뉴스 저장소: conftest.py의 news_db, 가짜 웹)
+                                     · test_capabilities.py · test_souls.py · test_k_super.py · test_k_app.py · test_events.py · test_group.py · test_group_workflows.py
                                      · test_boundaries.py(runtime/library/system import 경계)
                                      · test_advisory_judgement.py (계산 · 판단 검증 · 근거 장부 · 조회 전용 위임) · test_advisory_reviews.py (판단 저장 · 재평가 · 보고서 참조 A2A 전달 · 권한)
                                      · test_advisory_report.py (보고서 PDF) · test_advisory.py (K · Group 경영자문 Agent: lifecycle, Tool 오류 자체 정정, A2A 위임)
@@ -327,7 +332,7 @@ K전자 슈퍼에이전트 (LangGraph, MessagesState)
                               │ invoke
                               ▼
                        뉴스 에이전트 (LangGraph, MessagesState)
-                         model ──tool call──▶ run_company_risk_news_analysis(query, company, topics)
+                         model ──tool call──▶ run_news_briefing(query, purpose="risk", company, topics)
                                ◀── tool result ──┘        (news.json 조회)
                          model ──▶ 최종 응답 (한국어)
                               │
@@ -374,6 +379,8 @@ K전자 슈퍼에이전트 (LangGraph, MessagesState)
 
 - 각 Agent의 Skill(system prompt에 들어가는 업무 지침)과 Tool(`bind_tools`)은 자기 system의 `registry.py`에서
   `AGENT_ID` 기준으로 받습니다. Agent 파일은 Tool을 직접 import하지 않습니다.
+- Agent가 누구인지(정체성 · 역할 · 출력 규칙)는 `systems/<system>/souls/<모듈 이름>.md`(SOUL 파일)에 있습니다. system prompt는 SOUL 파일 → Skill 순으로 조립되고,
+  파일 전체가 모델에 들어가므로 사람용 메모는 적지 않습니다. 일을 하는 방법은 Skill, 데이터는 Tool, 권한은 코드(gateway · principal · Tool)가 맡습니다.
 - Group Super(:8001)는 요청을 보고 자기 전문 Agent 위임과 K전자 A2A 요청(`request_k_electronics_review` → K `/api/a2a/run`) 중에서 스스로 고릅니다. K의 lifecycle은 관찰용으로 Group 스트림에 relay되고, Group Super Agent 자체는 K의 최종 응답 텍스트만 받습니다.
 
 ### 이벤트 처리와 렌더링 분리

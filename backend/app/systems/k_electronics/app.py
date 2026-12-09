@@ -23,11 +23,13 @@ from .agents.advisory import run_advisory_agent
 from .agents.k_super import run_k_super
 from .agents.meeting import run_meeting_agent
 from .agents.news import run_news_agent
+from .tools.manage_news_watchlist import NEWS_WATCH
 
 app = FastAPI(title="K Electronics agent system", version="0.5.0")
 # Observer streams end on shutdown so uvicorn --reload can restart; the meeting store's mail /
-# reminder jobs start with the app (only when MEETINGS_BACKGROUND_JOBS=1) and stop with it.
-STOP = shutdown_signal(app, on_start=lambda stop: start_meeting_jobs(MEETING_STORE, stop, kg=lambda: KG_STORE.watch_pass(ask_model)))
+# reminder jobs and the users' news briefings start with the app (only when MEETINGS_BACKGROUND_JOBS=1) and stop with it.
+STOP = shutdown_signal(app, on_start=lambda stop: start_meeting_jobs(MEETING_STORE, stop, kg=lambda: KG_STORE.watch_pass(ask_model),
+                                                                     briefings=NEWS_WATCH.run_due))
 
 
 @app.get("/api/health")

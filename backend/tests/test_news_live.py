@@ -6,13 +6,13 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from app.library.tools.run_company_risk_news_analysis import make_run_company_risk_news_analysis
 from app.library.tools.run_news_briefing import make_run_news_briefing
 from app.library.workflows.news.feeds import KST, Feed
 from app.library.workflows.news.fetch import Fetcher
 from app.library.workflows.news.pipeline import Budget, gather
 from app.library.workflows.news_briefing import run_news_briefing
 from tests.test_news_pipeline import FakeWeb, article_html
+from tests.test_news_workflow import company_risk
 
 NOW = datetime(2026, 11, 15, 12, 0, tzinfo=KST)
 BUDGET = Budget(seconds=30)
@@ -102,8 +102,8 @@ def test_the_tools_keep_their_contracts(news_db, monkeypatch, tmp_path):
     out = briefing.invoke({"query": "가온반도체"})
     assert out["topics"] and all(a["outlet"] in ("가상일보", "모의경제") for t in out["topics"] for a in t["articles"])
 
-    risk = make_run_company_risk_news_analysis(news_db, feeds=feeds, fetcher=Fetcher(web(), host_gap=0))
-    r = risk.invoke({"query": "가온반도체 리스크", "company": "가온반도체", "topics": ["주요 고객"]})
+    risk = make_run_news_briefing(news_db, feeds=feeds, fetcher=Fetcher(web(), host_gap=0))
+    r = company_risk(risk, "가온반도체 리스크", "가온반도체", ["주요 고객"])
     assert r["matched"] == 1
     customer = r["risks"][0]
     assert customer["category"] == "customer_concentration" and customer["outlet_count"] == 2
@@ -169,8 +169,8 @@ def test_the_risk_view_reads_each_articles_own_risk_and_stance(news_db, monkeypa
     monkeypatch.setattr(briefing_module, "_llm", lambda: llm)
     feeds = tmp_path / "feeds.json"
     feeds.write_text(json.dumps({"feeds": [{"outlet": f.outlet, "url": f.url} for f in FEEDS]}, ensure_ascii=False), encoding="utf-8")
-    risk = make_run_company_risk_news_analysis(news_db, feeds=feeds, fetcher=Fetcher(web(), host_gap=0))
-    r = risk.invoke({"query": "가온반도체 리스크", "company": "가온반도체"})
+    risk = make_run_news_briefing(news_db, feeds=feeds, fetcher=Fetcher(web(), host_gap=0))
+    r = company_risk(risk, "가온반도체 리스크", "가온반도체")
     assert [(x["category"], x["level"]) for x in r["risks"]] == [("customer_concentration", "HIGH")]
     assert [p["headline"] for p in r["positive_signals"]] == ["가온반도체 신공장 착공"]
     tone = {o["outlet"]: (o["negative"], o["positive"]) for o in r["outlet_tone"]}
@@ -260,14 +260,13 @@ def test_without_the_embedding_model_the_search_falls_back_to_keywords(news_db):
 
 
 def test_semantic_hits_never_become_another_companys_risk(news_db, monkeypatch):
-    from app.library.tools import run_company_risk_news_analysis as risk_module
     from app.library.tools import run_news_briefing as briefing_module
-    from app.systems.k_electronics.tools.run_company_risk_news_analysis import run_company_risk_news_analysis as tool
+    from app.systems.k_electronics.tools.run_news_briefing import run_news_briefing as tool
 
     emb = BigramEmbedder()
     monkeypatch.setattr(briefing_module, "_llm", lambda: None)
-    monkeypatch.setattr(risk_module, "default_embedder", lambda: emb)
-    r = tool.invoke({"query": "뉴로엣지 인수 판단에 영향을 줄 외부 요인", "company": "뉴로엣지"})
+    monkeypatch.setattr(briefing_module, "default_embedder", lambda: emb)
+    r = company_risk(tool, "뉴로엣지 인수 판단에 영향을 줄 외부 요인", "뉴로엣지")
     assert r["coverage"]["search"]["mode"] == "hybrid" and r["coverage"]["search"]["semantic_only"] == 0
     reports = {t["id"] for x in r["risks"] for t in x["timeline"]}
     assert "NEWS-2026-09-18-01" not in reports  # 오메가파운드리's customer cut is close in meaning, not 뉴로엣지's risk
@@ -347,8 +346,8 @@ def test_registered_and_collected_articles_are_one_store(news_db, monkeypatch, t
     feeds = tmp_path / "feeds.json"
     feeds.write_text(json.dumps({"feeds": [{"outlet": feed.outlet, "url": feed.url}]}, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(briefing_module, "_llm", lambda: llm)
-    tool = make_run_company_risk_news_analysis(NEWS_STORE, feeds=feeds, fetcher=Fetcher(w, host_gap=0))
-    r = tool.invoke({"query": "뉴로엣지 리스크", "company": "뉴로엣지"})
+    tool = make_run_news_briefing(NEWS_STORE, feeds=feeds, fetcher=Fetcher(w, host_gap=0))
+    r = company_risk(tool, "뉴로엣지 리스크", "뉴로엣지")
     assert asked == ["art_" + __import__("hashlib").sha256(b"https://f.example/1").hexdigest()[:20]]  # the new one only
     categories = {x["category"]: x["source"]["id"] for x in r["risks"]}
     assert categories["customer_concentration"] == "NEWS-2026-11-17-01" and categories["regulatory"].startswith("art_")

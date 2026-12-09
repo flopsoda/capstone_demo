@@ -73,14 +73,13 @@ def no_conversation_memory(request, monkeypatch):
 
 @pytest.fixture(autouse=True)
 def no_publisher_feeds(monkeypatch):
-    from app.library.tools import run_company_risk_news_analysis as risk_tool, run_news_briefing as briefing_tool
+    from app.library.tools import run_news_briefing as briefing_tool
     from app.library.workflows.news.feeds import DEFAULT_FEEDS, load_feeds
 
     def tests_feeds(path=DEFAULT_FEEDS):
         return [] if path == DEFAULT_FEEDS else load_feeds(path)
 
-    for module in (briefing_tool, risk_tool):
-        monkeypatch.setattr(module, "load_feeds", tests_feeds)
+    monkeypatch.setattr(briefing_tool, "load_feeds", tests_feeds)
 
 
 @pytest.fixture(autouse=True)

@@ -5,10 +5,12 @@ The connection string is NEWS_DATABASE_URL, or MEETINGS_DATABASE_URL when that i
 Postgres, separate schemas). The schema is versioned: sql/NNN_*.sql run once each, in order,
 recorded in schema_version (store.migrate(), done on first use). A system may bind a data file
 of articles it already has (NewsStore(schema, seed=data/news.json), seed.py): it is applied after
-the migrations, once per process, and upserts the same rows every time. Those articles are then
+the migrations, once per process, and upserts the same rows every time; likewise its companies
+(companies=data/companies.json) become the entities the news is tagged with (entities.py). Those articles are then
 news like any other: every request searches, groups and analyzes everything stored the same way.
 
-Search: search(terms) — keywords (text or linked names); semantic_search(vector, model) — meaning
+Search: search(groups) — keywords (text or linked names; a group's other words count as it, an entity group
+counts its tagged articles; an article must match `min_match` groups, best matches first); semantic_search(vector, model) — meaning
 (pgvector cosine over news_article_embeddings, needs the `vector` extension on the server);
 pipeline.gather() fuses the two.
 
@@ -36,6 +38,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from ..meeting_store import StoreUnavailable
+from .text import Group
 
 SQL_DIR = Path(__file__).with_name("sql")
 LEVEL_RANK = {"title": 0, "snippet": 1, "partial": 2, "full": 3}
@@ -67,10 +70,11 @@ def migrations() -> list[tuple[int, Path]]:
 
 
 class NewsStore:
-    def __init__(self, schema: str, *, dsn: str | None = None, seed: Path | None = None):
+    def __init__(self, schema: str, *, dsn: str | None = None, seed: Path | None = None, companies: Path | None = None):
         self.schema = schema
         self._dsn = dsn
         self.seed = seed
+        self.companies = companies
         self._ready = False
         self._lock = threading.Lock()
 
@@ -137,6 +141,11 @@ class NewsStore:
                     from .seed import apply_seed  # seed.py imports this module
 
                     apply_seed(conn, self.schema, json.loads(self.seed.read_text(encoding="utf-8")))
+                if self.companies is not None and self.companies.exists():
+                    from .entities import from_company_data, upsert  # entities.py imports this module
+
+                    for entity in from_company_data(self.companies):
+                        upsert(conn, entity, source="company_data")
             self._ready = True
             return applied
 
@@ -173,16 +182,22 @@ class NewsStore:
             added += cur.rowcount
         return added
 
-    def pending(self, *, terms: list[str] | None, since: datetime | None, limit: int) -> list[dict[str, Any]]:
-        """Articles whose page was not fetched yet, newest first; with `terms`, only those whose
-        feed title/description name every term."""
+    def pending(self, *, terms: list[str] | list[Group] | None, since: datetime | None, limit: int,
+                min_match: int | None = None) -> list[dict[str, Any]]:
+        """Articles whose page was not fetched yet, newest first; with `terms` (words or groups), only those whose
+        feed title/description match `min_match` of them (default: all) — by their words, entity groups by name."""
         where, params = ["fetch_status = 'pending'"], {"limit": limit}
         if since is not None:
             where.append("(published_at IS NULL OR published_at >= %(since)s)")
             params["since"] = since
-        for i, t in enumerate(terms or []):
-            where.append(f"{_squeezed('title', 'summary')} LIKE %(t{i})s")
-            params[f"t{i}"] = f"%{_like(squeeze(t))}%"
+        groups = _as_groups(terms)
+        if groups:
+            hits = []
+            for i, g in enumerate(groups):
+                hits.append(f"({_squeezed('title', 'summary')} LIKE ANY(%(w{i})s))::int")
+                params[f"w{i}"] = _patterns(g.words)
+            where.append(f"({' + '.join(hits)}) >= %(need)s")
+            params["need"] = len(groups) if min_match is None else min_match
         with self.connect() as conn:
             return list(conn.execute(
                 f"SELECT id, url, title, summary FROM news_articles WHERE {' AND '.join(where)} "
@@ -220,28 +235,48 @@ class NewsStore:
 
     # ── search and reuse ─────────────────────────────────────────────────────
 
-    def search(self, terms: list[str], *, since: datetime, until: datetime | None = None, limit: int = 200) -> list[dict[str, Any]]:
-        """Stored articles that name every term — in the title, description or body (spacing and joining
-        marks ignored), or as a name the article is linked to (news_mentions: a company it is about) —
-        published in the window, newest first."""
-        if not terms:
+    def search(self, terms: list[str] | list[Group], *, since: datetime, until: datetime | None = None, limit: int = 200,
+               min_match: int | None = None) -> list[dict[str, Any]]:
+        """Stored articles published in the window that match `min_match` (default: all) of the groups — a group
+        is matched by any of its words in the title, description or body (spacing and joining marks ignored) or as
+        a name the article is linked to (news_mentions), an entity group only by the articles tagged with its
+        entity — best first: groups matched (in the headline counting double), then newest. When groups name
+        entities, an article must be tagged with one of them, whatever else it matches: most of "삼성전자 HBM 수율"
+        is not an article about another company's HBM yield. `matched` and `score` are on each row."""
+        groups = _as_groups(terms)
+        if not groups:
             return []
-        where = ["published_at >= %(since)s"]
-        params: dict[str, Any] = {"since": since, "limit": limit}
+        where = ["a.published_at >= %(since)s"]
+        params: dict[str, Any] = {"since": since, "limit": limit, "need": len(groups) if min_match is None else min_match}
         if until is not None:
-            where.append("published_at <= %(until)s")
+            where.append("a.published_at <= %(until)s")
             params["until"] = until
-        for i, t in enumerate(terms):
-            where.append(f"({_squeezed('a.title', 'a.summary', 'a.body')} LIKE %(t{i})s OR EXISTS (SELECT 1 FROM news_mentions m "
-                         f"WHERE m.article_id = a.id AND {_squeezed('m.surface')} = %(s{i})s))")
-            params[f"t{i}"] = f"%{_like(squeeze(t))}%"
-            params[f"s{i}"] = squeeze(t)
+        flags = []
+        for i, g in enumerate(groups):
+            if g.entity:
+                params[f"e{i}"] = g.entity
+                text = f"EXISTS (SELECT 1 FROM news_mentions m WHERE m.article_id = a.id AND m.entity_ref = %(e{i})s)"
+                title = f"EXISTS (SELECT 1 FROM news_mentions m WHERE m.article_id = a.id AND m.entity_ref = %(e{i})s AND m.in_title)"
+            else:
+                params[f"w{i}"], params[f"s{i}"] = _patterns(g.words), [squeeze(w) for w in g.words]
+                text = (f"({_squeezed('a.title', 'a.summary', 'a.body')} LIKE ANY(%(w{i})s) OR EXISTS (SELECT 1 FROM news_mentions m "
+                        f"WHERE m.article_id = a.id AND {_squeezed('m.surface')} = ANY(%(s{i})s)))")
+                title = f"{_squeezed('a.title')} LIKE ANY(%(w{i})s)"
+            flags.append(f"{text} AS c{i}, {title} AS t{i}")
+        named = [f"f.c{i}" for i, g in enumerate(groups) if g.entity]
+        if named:
+            where.append(f"({' OR '.join(named)})")
+        matched = " + ".join(f"f.c{i}::int" for i in range(len(groups)))
+        score = " + ".join(f"(CASE WHEN f.t{i} THEN 2 WHEN f.c{i} THEN 1 ELSE 0 END)" for i in range(len(groups)))
         with self.connect() as conn:
             return list(conn.execute(
-                f"""SELECT a.*, o.name AS outlet, ea.event_id
-                    FROM news_articles a JOIN news_outlets o ON o.domain = a.outlet_domain
-                    LEFT JOIN news_event_articles ea ON ea.article_id = a.id
-                    WHERE {' AND '.join(where)} ORDER BY a.published_at DESC LIMIT %(limit)s""", params))
+                f"""SELECT * FROM (
+                        SELECT a.*, o.name AS outlet, ea.event_id, {matched} AS matched, {score} AS score
+                        FROM news_articles a JOIN news_outlets o ON o.domain = a.outlet_domain
+                        LEFT JOIN news_event_articles ea ON ea.article_id = a.id
+                        CROSS JOIN LATERAL (SELECT {', '.join(flags)}) f
+                        WHERE {' AND '.join(where)}) x
+                    WHERE x.matched >= %(need)s ORDER BY x.score DESC, x.published_at DESC LIMIT %(limit)s""", params))
 
     def semantic_search(self, vector: list[float], model: str, *, since: datetime, until: datetime | None = None,
                         limit: int = 30, floor: float = 0.0) -> list[dict[str, Any]]:
@@ -455,6 +490,14 @@ def squeeze(text: str) -> str:
 def _squeezed(*columns: str) -> str:
     joined = " || ' ' || ".join(columns)
     return f"regexp_replace(lower({joined}), '[[:space:]·ㆍ‧-]+', '', 'g')"
+
+
+def _as_groups(terms: list[str] | list[Group] | None) -> list[Group]:
+    return [t if isinstance(t, Group) else Group(t, (t,)) for t in terms or []]
+
+
+def _patterns(words: tuple[str, ...]) -> list[str]:
+    return [f"%{_like(squeeze(w))}%" for w in words if squeeze(w)]
 
 
 def _like(term: str) -> str:

@@ -4,7 +4,8 @@ from app.library.workflows.meeting_context_retrieval import retrieve_meeting_con
 from app.library.workflows.meeting_store import Viewer
 from app.library.workflows.advisory.analysis import analyze
 from app.systems.group import DATA_DIR, MEETING_STORE
-from app.systems.group.tools.run_company_risk_news_analysis import run_company_risk_news_analysis as group_risk_news
+from app.systems.group.tools.run_news_briefing import run_news_briefing as group_news
+from tests.test_news_workflow import company_risk
 
 EXECUTIVE = Viewer("ceo@example.com", "", frozenset({"executive"}), 4, True)
 COMPANIES = DATA_DIR / "companies.json"
@@ -20,7 +21,7 @@ def test_group_meeting_store_has_the_investment_committee_premeeting(meeting_db)
 
 
 def news(query, company):
-    return group_risk_news.invoke({"query": query, "company": company})
+    return company_risk(group_news, query, company)
 
 
 def test_group_news_store_covers_subsidiaries_and_group_targets(news_db, monkeypatch):

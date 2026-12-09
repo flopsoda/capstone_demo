@@ -41,7 +41,7 @@ Group Super Agent
 Subsidiary Super Agent
        │
        ├── Meeting Agent ──▶ run_meeting_context_retrieval
-       ├── News Agent ─────▶ run_news_briefing · run_company_risk_news_analysis
+       ├── News Agent ─────▶ run_news_briefing · manage_news_watchlist
        └── Management Advisory Agent ──▶ query_enterprise_kg · run_mna_review · record_advisory_opinion
                                          └─(조회 전용 위임)▶ Meeting / News Agent
                 │
@@ -88,7 +88,7 @@ K Electronics Super
 - 위임은 LLM의 실제 tool calling으로 일어난다. 위임 문장(`task`)은 LLM이 작성하므로 실행마다 달라질 수 있다.
 - Super Agent는 직접 분석하거나 답을 지어내지 않는다 (K Super system prompt 규칙).
 
-**Current implementation** — `backend/app/runtime/agent_core.py`(Super core) + `backend/app/systems/k_electronics/agents/k_super.py`(정체성)
+**Current implementation** — `backend/app/runtime/agent_core.py`(Super core) + `backend/app/systems/k_electronics/agents/k_super.py` · `souls/k_super.md`(정체성)
 - Phase 1(2026-10-12)에서 Specialist와 같은 방식으로 **공통 super core**를 두었다: `agent_core.SuperAgent(agent_id, display_name, system_prompt, tools)`,
   `build_super_graph(spec)`(LangGraph `StateGraph(MessagesState)`, 노드 `model` / `tools`), `run_super(spec, graph, request, invocation=...)`.
   `k_super.py`에는 `AGENT_ID` · `IDENTITY` · Registry 조회 · `SPEC` · `build_k_super()` · `run_k_super()`만 있다.
@@ -105,7 +105,7 @@ K Electronics Super
   "등록된 위임 Tool을 모두 호출했는가"를 보는 코드는 없다. Registry의 Tool 목록은 checklist가 아니며, 요청에 따라 일부 전문 Agent만 쓸 수 있다
   (`tests/test_agents.py`: 회의 결정사항만 묻는 요청은 Meeting 위임 한 번 뒤 바로 답한다).
 - 종합은 K Super LLM이 자기 message history(원 요청 + 위임 `ToolMessage`들)를 보고 쓴다. 별도 Synthesis Tool / Agent, 결과 aggregation 구조, 고정 template은 없다.
-  어떤 항목을 어떻게 쓰는지는 실행마다 다를 수 있다. 출력 형식 규칙(한국어, 마크다운 없이 줄바꿈과 "- " 목록)은 `IDENTITY`에 있다.
+  어떤 항목을 어떻게 쓰는지는 실행마다 다를 수 있다. 출력 형식 규칙(한국어, 마크다운 없이 줄바꿈과 "- " 목록)은 `IDENTITY`(SOUL 파일 `souls/k_super.md`)에 있다.
 - 남은 검사는 근거 검사 둘뿐이다: 위임 Tool을 하나도 호출하지 않고 응답하면(K Super가 스스로 지어낸 답) `AgentError("k_super", ...)`,
   최종 응답이 비어 있으면 `AgentError`. mock으로 대체하지 않는다.
 - **대화 기억 (2026-11-21, 2026-12-07 2-Tier 개선, `runtime/memory.py` · `library/workflows/memory/`).** Super Agent는 사용자와의 직접 대화를 사용자별로 계속 기억한다.
@@ -150,14 +150,15 @@ User        → Specialist Agent   (직접 대화)
 - 세 Agent는 `runtime/agent_core.py`의 **공통 specialist core** 하나를 쓴다: `Specialist(agent_id, display_name, system_prompt, tools)` 값 객체,
   `build_specialist_graph(spec)`(LangGraph `StateGraph(MessagesState)`, `model ⇄ tools` 루프), `run_specialist(spec, graph, task, invocation=...)`.
   Agent 파일에는 `AGENT_ID` · `IDENTITY` · Registry 조회(`SYSTEM_PROMPT`, `TOOLS`) · `build_*_agent()` · `run_*_agent()`만 있다.
+  `IDENTITY`의 본문은 SOUL 파일(`systems/<system>/souls/<모듈 이름>.md`)이고 `runtime/souls.load_soul(__file__)`이 import 시점에 읽는다 (2026-11-27, 내용 변경 없이 코드 문자열에서 옮김).
 - Registry가 허용한 Capability:
   - Meeting: Skill `meeting_context_analysis`(조회·정리 · 브리핑 지침), `meeting_minutes_writing`(transcript → 초안 → 확정 지침), `meeting_follow_up`(진행 추적 · 갱신 · 일정 지침),
     Tool `run_meeting_context_retrieval`, `save_meeting_minutes`, `run_action_item_tracking`, `update_action_item`, `run_meeting_schedule` ([3.3](#33-workflow-tool)).
-  - News: Skill `external_risk_analysis`(외부 리스크 조사·정리 지침, 응답 형식), `news_briefing`(일반 뉴스 브리핑 지침, 응답 형식), Tool `run_news_briefing`(기본 파이프라인: 주제 동향 브리핑), `run_company_risk_news_analysis`(특정 기업의 의사결정 리스크 조사). News Agent는 외부 뉴스만 다루며 회의 저장소 · 기업 검토 자료를 읽지 않는다 (둘을 잇는 일은 결과를 함께 가진 Super Agent의 몫).
+  - News: Skill `news_briefing`(뉴스 브리핑 · 기업 리스크 보고 지침, 응답 형식), Tool `run_news_briefing`(뉴스 Tool 하나: 주제 동향 브리핑, `company`를 주면 그 기업 기사만, `purpose="risk"`면 기업 리스크 `company_risk`까지), `manage_news_watchlist`(사용자별 관심 목록과 일간 · 주간 브리핑). News Agent는 외부 뉴스만 다루며 회의 저장소 · 기업 검토 자료를 읽지 않는다 (둘을 잇는 일은 결과를 함께 가진 Super Agent의 몫).
   - Advisory (2026-11-22 재설계): Skill `mna_feasibility_review`(스스로 조사 → Tool로 계산 → 직접 판단 → 기록 · 보고서), `enterprise_knowledge`(지식 그래프를 근거별로 읽는 지침),
     Tool `query_enterprise_kg` · `run_mna_review`(사실 · 수치만, 권고 없음) · `record_advisory_opinion` · `add_advisory_details`(판단 검증 · 저장 · 보고서 참조, 두 번에 나눠 기록) · `lookup_advisory_reviews`(저장된 이전 판단),
     `ask_meeting_agent` · `ask_news_agent`(미팅 · 뉴스 Agent에 대한 **조회 전용 위임** — Specialist가 다른 Specialist를 부르는 유일한 경로, 3.4).
-    최종 권고는 Advisory LLM이 정한다. K와 Group의 경영자문 Agent는 같은 Skill · Tool factory · workflow를 쓰고, Agent 파일에는 정체성과 재귀 한도(40)만 다르다.
+    최종 권고는 Advisory LLM이 정한다. K와 Group의 경영자문 Agent는 같은 Skill · Tool factory · workflow를 쓰고, SOUL 파일(정체성)과 Agent 파일의 재귀 한도(40)만 다르다.
 - **호출 맥락(invocation)** 은 `"delegation" | "direct"` 두 가지다. 같은 그래프가 쓰이고, 호출 맥락은 LangGraph `config["configurable"]`로 실행마다 전달된다 (state에 넣지 않는다).
   - 모델에게는 system context 끝에 한 문단(`agent_core.INVOCATION_CONTEXT`)으로 알려 준다: delegation이면 "슈퍼에이전트에게 돌아가는 보고이므로 Tool 결과에 근거하라", direct면 "인사·개념 질문에는 Tool 없이 답하고 데이터가 필요한 업무면 Tool을 쓰라".
   - delegation(`delegate_to_*` Tool 안, 기본값)에서 Workflow Tool 없이 답하면 `AgentError(agent_id, ...)`. 데이터에 근거하지 않은 보고서가 K Super에 올라가면 안 되기 때문이다.
@@ -173,7 +174,7 @@ Workflow Tool은 **Agent가 아니다**.
 ```text
 Meeting Agent   → run_meeting_context_retrieval · save_meeting_minutes · run_action_item_tracking · update_action_item · run_meeting_schedule
                   · manage_mail_outbox · run_task_requests (K만) · correct_transcript · run_decision_review (Group만)
-News Agent      → run_news_briefing · run_company_risk_news_analysis
+News Agent      → run_news_briefing · manage_news_watchlist
 Advisory Agent  → query_enterprise_kg · run_mna_review · record_advisory_opinion · add_advisory_details · lookup_advisory_reviews (+ ask_meeting_agent · ask_news_agent: 조회 전용 위임)
 ```
 
@@ -254,7 +255,8 @@ Advisory Agent  → query_enterprise_kg · run_mna_review · record_advisory_opi
     Super Agent 위임 경로(`run_meeting_agent`의 delegation)에는 변환본이 오지 않으므로 이 단계가 없다.
   - **배경 작업.** `jobs.start_meeting_jobs`(app lifespan, `MEETINGS_BACKGROUND_JOBS=1`일 때만): 매분 발송 대기 메일을 SMTP(`SMTP_*`, 미설정이면 대기)로 발송(5회 실패하면 failed,
     발송 대기가 된 지 3일이 지난 메일은 늦게 보내지 않고 failed — 메일 서버를 나중에 설정했을 때 지난 안내가 한꺼번에 나가지 않도록),
-    매일 `MEETINGS_DAILY_HOUR`(9시 KST)부터 기한 알림 · 주소 재조회 · 만료 transcript 삭제, system이 결정 감시를 주면 `MEETINGS_WATCH_INTERVAL`(600초)마다 새 기사 대조 (시작할 때 한 번 먼저). schema별 advisory lock.
+    매일 `MEETINGS_DAILY_HOUR`(9시 KST)부터 기한 알림 · 주소 재조회 · 만료 transcript 삭제, system이 결정 감시를 주면 `MEETINGS_WATCH_INTERVAL`(600초)마다 새 기사 대조 (시작할 때 한 번 먼저),
+    system이 관심 목록 브리핑을 주면 `NEWS_BRIEFING_INTERVAL`(600초)마다 할 때가 된 브리핑 만들기(`news_watch.run_due`). schema별 advisory lock.
   - **결정 감시 (2026-11-03, `decision_watch.py`, Tool `run_decision_review` · Skill `decision_review`, Group).** 회의록의 결정(결정 · 의결 · 기준)에 회의에서 밝힌 전제 · 조건을
     `save_meeting_minutes`의 `decisions[].premises`(kind premise | condition, `review_when`, `watch` 단어)로 남긴다. 배경 작업이 system 뉴스 저장소(데이터 파일로 등록된 기사와 피드로 모은 기사, 조회 기간의 최신 300건 — 2026-11-21; 저장소가 없으면 `data/news.json`)의 새 기사를
     `watch` 단어로 거른 뒤 system의 chat model에게 전제마다 broken · at_risk · none을 묻고(전제 × 기사 한 번씩, 모델 오류면 at_risk · 단어 일치), 흔들린 전제는 상태를 바꾸고
@@ -273,30 +275,41 @@ Advisory Agent  → query_enterprise_kg · run_mna_review · record_advisory_opi
   `feeds.py` — 언론사 자체 RSS 2.0 / Atom / 뉴스 sitemap을 한 파서로 읽음(EUC-KR, 깨진 XML 허용, 추적 파라미터를 뺀 URL이 기사 identity), 기본 목록 `feeds.json`(언론사 29곳, 피드 36개). 검색 API(네이버 · Google 뉴스 등)는 쓰지 않는다.
   `fetch.py` — 자체 User-Agent, robots.txt(RFC 9309, protego; 4xx = 제한 없음, 5xx · 연결 실패 = 전체 불허), 시간 제한, 3MB 상한, host별 간격. 차단(401/403/429 등) · 봇 확인 페이지 · robots 불허는 우회하지 않고 상태로 기록.
   `extract.py` — trafilatura 본문(`deduplicate=False`: 문서 간 중복 제거 캐시가 다른 매체의 같은 통신사 문단을 지우므로) + 한국어 기사 공통 정제(저작권 문구, 기자 이메일 · 문단 끝 서명, 많이 본 뉴스, 등록 · 수정 시각 줄, 맨 위 제목 반복, 언론사 기계 요약과 그 안내문 등; 실측 178건에서 잔여물 85건 → 2건) → `content_level`(full ≥ 400자 / partial ≥ 150자 / snippet = 페이지·피드 설명 / title). "AI 학습·활용 금지" 고지는 `usage_notice`로 기록하고 그 기사는 LLM에 본문 앞부분만 넘긴다.
-  `store.py` — `NewsStore(schema, seed=path)`: system별 schema(K `kelec_news`, Group `grp_news`), `NEWS_DATABASE_URL`(없으면 `MEETINGS_DATABASE_URL`), `sql/NNN_*.sql`을 순서대로 한 번씩 적용하고 `schema_version`에 기록, 그 뒤 `seed` 파일을 프로세스당 한 번 반영(고정 키 upsert라 재시작 · 반복 등록해도 중복 없음). 테이블: `news_outlets`, `news_feeds`, `news_articles`(id = RSS 기사는 `art_` + 정규화 URL의 sha256, 등록 기사는 파일의 id; 출처 URL(링크 없는 등록 기사는 NULL) · 발견 · 수집 시각 · 수집 결과(등록 기사 `imported`) · 본문 · content_level), `news_mentions`(표면형 + KG가 채울 `entity_ref`), `news_events`(UUID) · `news_event_articles`(기사는 한 사건에 한 번 배정되고 유지), `news_article_analysis` · `news_event_analysis`(대상 · 분석기 버전별), `news_ingest_runs`, `news_article_embeddings`(기사 · 모델별 벡터, pgvector `public.vector`, 임베딩한 텍스트의 content_level — 본문을 새로 얻으면 다시 임베딩; `sql/003`). pgvector 확장이 없으면 `StoreUnavailable`.
+  `store.py` — `NewsStore(schema, seed=path, companies=path)`: system별 schema(K `kelec_news`, Group `grp_news`), `NEWS_DATABASE_URL`(없으면 `MEETINGS_DATABASE_URL`), `sql/NNN_*.sql`을 순서대로 한 번씩 적용하고 `schema_version`에 기록, 그 뒤 `seed` 파일을 프로세스당 한 번 반영(고정 키 upsert라 재시작 · 반복 등록해도 중복 없음), `companies`(`data/companies.json`)의 기업을 엔티티로 등록(`entities.py`). 테이블: `news_outlets`, `news_feeds`, `news_articles`(id = RSS 기사는 `art_` + 정규화 URL의 sha256, 등록 기사는 파일의 id; 출처 URL(링크 없는 등록 기사는 NULL) · 발견 · 수집 시각 · 수집 결과(등록 기사 `imported`) · 본문 · content_level), `news_mentions`(표면형 + KG가 채울 `entity_ref`), `news_events`(UUID) · `news_event_articles`(기사는 한 사건에 한 번 배정되고 유지), `news_article_analysis` · `news_event_analysis`(대상 · 분석기 버전별), `news_ingest_runs`, `news_article_embeddings`(기사 · 모델별 벡터, pgvector `public.vector`, 임베딩한 텍스트의 content_level — 본문을 새로 얻으면 다시 임베딩; `sql/003`), `news_entities`(기업 엔티티: KG와 같은 id `org:<정규화 이름>`, 이름 · 별칭 · 제외 이름 · 확인 낱말 · 동명 여부, 어디까지 태깅했는지) · `news_query_expansions`(질의별로 모델이 준 다른 표기, `sql/004`). pgvector 확장이 없으면 `StoreUnavailable`.
   다른 구성요소(Enterprise KG)가 읽는 인터페이스: `get_article(s)`, `get_event`, `events_for(surface | entity_ref)`, `provenance` — 안정 id, LLM · 네트워크 없음.
   `embed.py` — 의미 검색용 임베딩: 로컬 Ollama의 `embeddinggemma`(`NEWS_EMBED_MODEL`, `none`이면 끔; `NEWS_EMBED_URL`). 텍스트는 제목 + 본문 앞 500자(AI 이용 고지 기사는 첫머리 200자, 본문 없으면 요약). 모델의 검색용 프롬프트("task: search result | query: " / "title: none | text: ")를 붙인다. 실패하면 `EmbedUnavailable`, 60초 동안 다시 부르지 않음.
   `seed.py` — 초기 등록: 기사(파일 id · 날짜 · 매체 → 도메인 맵), 사건(`event` 키의 uuid5), 기사별 분석(`companies`의 각 이름을 대상으로, `method: imported`), 언급(`companies` → `news_mentions` 표면형). 등록 뒤에는 다른 기사와 같다(사건 유지, 같은 버전 분석 재사용).
-  `pipeline.py` — `ingest()`: TTL(15분)이 지난 피드만 수집 → 모든 항목을 피드 데이터로 저장(같은 URL은 한 번) → 지금 필요한 기사(요청: 피드 제목 · 설명에 질의어가 모두 있는 것, 남는 자리는 피드 텍스트가 질의와 의미가 가까운 것; 주기 수집: 전부)의 본문만 시간 · 건수 예산(요청 12초 · 15건) 안에서 가져옴 → 추출 결과 저장 → 벡터가 없거나 텍스트가 나아진 기사를 최신순으로 임베딩(요청 64건 · 3초, 주기 수집은 저장소 전체). 실패는 기록하고 계속, 예산을 넘긴 기사는 다음 실행으로 남김.
-  `gather()`: 요청 하나 = `ingest(질의어)` → 저장소 전체를 두 방식으로 검색해 합침(이전 요청 · 주기 수집이 모은 기사 재사용): 키워드(제목 · 설명 · 본문 또는 기사가 연결된 이름(`news_mentions`)에 질의어가 모두 있는 기간 내 기사, 공백 · 가운뎃점 · 하이픈 무시("원·달러" = "원달러"), 최신순)와 의미(질의 벡터와 코사인 유사도 상위 30건 중 0.35 이상 · 1위와 0.08 이내) → RRF(1/(60+순위) 합)로 순위. 질의어를 지우지 않는다. `widen=False`(기업 리스크)면 의미 검색은 키워드로 찾은 기사의 순서만 바꾸고 새 기사를 넣지 않는다. 임베딩 모델을 못 쓰면 키워드만(`coverage.search.mode = "keyword"`, 오류 · 안내문) → 중복 제거 → 질의어 언급 저장 → 사건 배정(`cluster.py`) → `freshness`(이번에 발견 · 본문 수집 · 재사용 건수) · `coverage`(`ok` / `partial` / `low`, `search`: 방식 · 키워드 / 의미 / 의미로만 찾은 건수 · 모델 · 이번에 임베딩한 수).
+  `pipeline.py` — `ingest()`: TTL(15분)이 지난 피드만 수집 → 모든 항목을 피드 데이터로 저장(같은 URL은 한 번) → 지금 필요한 기사(요청: 피드 제목 · 설명이 질의의 낱말 묶음을 필요한 만큼 맞춘 것, 남는 자리는 피드 텍스트가 질의와 의미가 가까운 것; 주기 수집: 전부)의 본문만 시간 · 건수 예산(요청 12초 · 15건) 안에서 가져옴 → 추출 결과 저장 → 벡터가 없거나 텍스트가 나아진 기사를 최신순으로 임베딩(8건씩, 요청 64건 · 3초, 주기 수집은 저장소 전체). 실패는 기록하고 계속, 예산을 넘긴 기사는 다음 실행으로 남김.
+  `gather()`: 요청 하나 = 질의의 낱말 묶음(`expand.py`) → `ingest(묶음)` → 질의가 부른 엔티티를 새 기사에 태깅 → 저장소 전체를 두 방식으로 검색해 합침(이전 요청 · 주기 수집이 모은 기사 재사용): 키워드(묶음마다 그 낱말이나 다른 표기가 제목 · 설명 · 본문 또는 기사가 연결된 이름(`news_mentions`)에 있으면 맞음, 엔티티 묶음은 그 엔티티로 태깅된 기사만; 묶음 1~2개면 모두, 3개부터는 하나 빼고 맞으면 되는 기간 내 기사(`text.required`) — 단 질의가 엔티티를 부르면 그 엔티티(여럿이면 그중 하나)로 태깅된 기사만, 공백 · 가운뎃점 · 하이픈 무시("원·달러" = "원달러"), 맞힌 묶음이 많은 순(제목에서 맞으면 두 배) · 같으면 최신순)와 의미(질의 벡터와 코사인 유사도 상위 30건 중 0.35 이상 · 1위와 0.08 이내) → RRF(1/(60+순위) 합)로 순위. 질의어를 지우지 않는다. `widen=False`(기업 리스크)면 의미 검색은 키워드로 찾은 기사의 순서만 바꾸고 새 기사를 넣지 않는다. 기업 요청의 나머지 낱말(`focus`, 예: "삼성전자 HBM"의 HBM — 리스크 종류 낱말과 어느 뉴스에나 쓰이는 말(`expand.GENERIC`: 최근 · 이슈 · 소식 …)은 빼고)을 모두 가진 기사가 3건 이상이면 그 기사로 좁히고, 아니면 그 기업 기사 전부를 둔다(`search.focus` · `focused`). 임베딩 모델을 못 쓰면 키워드만(`coverage.search.mode = "keyword"`, 오류 · 안내문) → 중복 제거 → 질의어 언급 저장 → 사건 배정(`cluster.py`) → `freshness`(이번에 발견 · 본문 수집 · 재사용 건수) · `coverage`(`ok` / `partial` / `low`, `search`: 방식 · 낱말 묶음(`groups`, `groups_required`) · 키워드 / 의미 / 의미로만 찾은 건수 · 모델 · 이번에 임베딩한 수).
   `cluster.py` — 중복(같은 링크 · 같은 매체의 같은 본문 · 거의 같은 제목), 전재(다른 매체의 같은 본문 · 거의 같은 첫 문단 → `syndicated_from`, 첫 줄의 통신사 표기 "(서울=연합뉴스)"는 그 통신사의 보도로 셈)와 사건(질의어를 뺀 제목 bigram 유사도 ≥ 0.25 또는 같은 본문 · 비슷한 첫 문단, 3일 안). 이미 사건이 있는 기사(등록 기사 포함)는 그대로 두고 새 기사만 배정하므로 사건 id는 바뀌지 않는다.
   `analysis.py` — 대상(요청 주제)에 대한 분석을 서로 다른 질문으로 나눔: 기사별 `stance`(보도 관점 favorable / critical / neutral / unknown — 본문(또는 AI 이용 고지 시 첫머리)이 있을 때만 판단, 요약 · 제목만이면 unknown) · `article_type`(report / opinion / press_release / wire_copy) · `risk`(보도 관점과 독립) · `key_facts` · `entities`, 사건별 `impact`(positive / negative / mixed / neutral / unknown) · 근거 기사 id가 붙은 `evidence_facts` · `implication`(경영적 의미), 매체별 `outlet_tone`(그 매체 기사들의 stance 집계, 전재 · unknown 제외, 2건 미만 판단 보류)과 사건 안의 `stance_by_outlet` · `divergent_coverage`.
   **근거 구절 확인 (2026-12-07):** 사건 분석의 사실마다 LLM이 근거 기사에서 그대로 옮긴 `quote`를 함께 내고, `verify_quote`가 그 구절이 인용한 기사의 제목 · text에 글자 그대로 있는지 확인한다(공백 · 따옴표 · 문장부호만 무시, 6자 미만은 증거로 보지 않음; 다른 기사에 있으면 그 기사 id로 고침). 없거나 원문에 없는 사실은 버리고 `unverified_facts`로 세며, 남은 사실이 없으면 규칙 사실(기사 자신의 문장)을 쓴다. 사실마다 `verified`. 분석기 버전 `event-v2`.
   LLM(기사 8건 단위 배치, 병렬 3)이 답하고 규칙이 먼저 값을 채우며 스키마에 안 맞는 답은 필드 단위로 버린다. 기사 분석은 `news_article_analysis`에 (기사, 대상, `article-v1`)로 저장해 다음 요청에서 재사용, 사건 분석은 `news_event_analysis`에 저장(KG 참조용). 등록 기사의 분석은 초기 데이터로 들어온 것(`method: imported`)을 같은 방식으로 재사용한다.
-  `labels.py` — 리스크 분류(일반 10종: 고객 집중도, 법적 분쟁, 핵심인력, 노사, 규제, 주가 반응, 생산 차질, 재무 · 실적, 지배구조, 보안 · 안전 사고)와 종류별 확인 사항(`CHECK_POINTS`, M&A · 투자 검토는 이 목록을 렌즈로 씀), 키워드 규칙. `text.py` — 질의어 · 제목 유사도.
-  `collect.py` — 주기 수집 CLI(`python -m app.library.workflows.news.collect --schema kelec_news [--watch 분] [--embed-only]`): 같은 `ingest()`를 모든 피드 · 큰 예산으로(임베딩 포함), `--embed-only`는 수집 없이 저장소의 미임베딩 기사만. 사건 · 분석은 요청이 그 주제를 물을 때 만든다.
-- `backend/app/library/tools/run_news_briefing.py`: `make_run_news_briefing(store)` → `@tool("run_news_briefing")`, 인자 `query: str, purpose: str = "general", days: int | None`(비우면 조회 기간 전체 120일, 최대도 그 값).
-  기업 · 산업 · 시장 · 규제 · 인물 등 어떤 주제든 받는다. `news_briefing.run_news_briefing`(`gather` → 사건별 브리핑). 저장소가 없거나 연결되지 않으면 `{"error": ...}` 결과. LLM 호출은 90초 제한, 실패 · 시간 초과면 규칙 결과.
+  `labels.py` — 리스크 분류(일반 10종: 고객 집중도, 법적 분쟁, 핵심인력, 노사, 규제, 주가 반응, 생산 차질, 재무 · 실적, 지배구조, 보안 · 안전 사고)와 종류별 확인 사항(`CHECK_POINTS`, M&A · 투자 검토는 이 목록을 렌즈로 씀), 키워드 규칙. `text.py` — 질의어 · 낱말 묶음(`Group`) · 필요한 묶음 수 · 제목 유사도.
+  `entities.py` — 기업 엔티티와 태깅: 별칭이 따로 선 이름일 때만 언급으로 셈(앞에 글자가 붙지 않고, 뒤에는 조사만 — "삼성전자가"는 맞고 "삼성전자서비스" · "SK하이닉스"의 "SK"는 아님, 이름 안 띄어쓰기 허용), 제외 이름 안의 언급은 빼고, 동명(`ambiguous`)이면 확인 낱말이 함께 있어야 함. 규칙이라 모델 호출 없음.
+  `tag(store)`가 엔티티마다 마지막 태깅 뒤 발견 · 수집된 기사만 보고 `news_mentions.entity_ref`를 채운다(이름이 바뀌면 조회 기간 전체를 다시, 등록 기사는 파일의 기업 목록대로 연결). 기업 데이터의 기업과 사용자가 지켜보는 대상이 엔티티다. 엔티티 행을 잠가(`FOR UPDATE`) 한 번에 한 태깅만, 마지막 표시보다 20분 앞(`TAG_OVERLAP`: 수집 한 번이 시작 시각으로 기록하는 기사)부터 (시각, id) 순으로 5000건씩 끝까지 보고, 새로 연결한 기사 수를 돌려준다.
+  `expand.py` — 질의의 낱말 묶음: 엔티티 이름이면(여러 낱말의 이름은 가장 긴 연속 낱말로: "SK 하이닉스", "Samsung Electronics") 그 엔티티(태깅된 기사), 리스크 종류의 요청 낱말(`RISK_CATEGORY_KEYWORDS`, 예: 핵심인력 · 이탈)이면 기사가 쓰는 낱말(`ARTICLE_CUES`, 예: 이직 · 퇴사 · 사임)로 넓히고 같은 종류의 낱말은 한 묶음, 나머지 낱말은 채팅 모델이 준 다른 표기(영문 · 한글 표기, 약칭, 띄어쓰기, 같은 뜻의 말; 상위어 금지 — 낱말의 일부("가온반도체"의 "반도체")는 버림, 최대 4개, 15초 제한)로 넓힌다. 엔티티 낱말은 질의어 언급 저장(`save_mentions`)에서 빼 태깅한 행을 덮어쓰지 않는다. 모델 답은 질의별로 저장해 다시 묻지 않고, 답이 없으면 하루 뒤 다시 묻는다.
+  `collect.py` — 주기 수집 CLI(`python -m app.library.workflows.news.collect --schema grp_news --schema kelec_news [--watch 분] [--embed-only]`): schema마다 차례로 같은 `ingest()`를 모든 피드 · 큰 예산으로(임베딩 포함) 돌리고 엔티티를 태깅한다. 한 schema의 실패는 기록하고 다음으로. `--embed-only`는 수집 없이 저장소의 미임베딩 기사만. 사건 · 분석은 요청이 그 주제를 물을 때 만든다.
+- `backend/app/library/tools/run_news_briefing.py`: `make_run_news_briefing(store)` → `@tool("run_news_briefing")`, 인자 `query: str, purpose: str = "general", days: int | None, company: str | None, topics: list[str] | None`(days를 비우면 조회 기간 전체 120일, 최대도 그 값).
+  News Agent의 뉴스 Tool은 이것 하나다(2026-12-06, 12장 22번). 기업 · 산업 · 시장 · 규제 · 인물 등 어떤 주제든 받는다. `news_briefing.run_news_briefing`(`gather` → 사건별 브리핑). `company`를 주면 `gather(company, meaning=query, widen=False)`로 그 기업 기사만(다른 기업 기사는 의미가 가까워도 들어오지 않음), 분석 대상도 그 기업이고, `purpose="risk"`면 같은 기사 · 분석으로 기업 리스크 view(`company_risk`, `topics` = 우선 확인할 리스크 주제)를 함께 돌려준다.
+  저장소가 없거나 연결되지 않으면 `{"error": ...}` 결과. LLM 호출은 90초 제한, 실패 · 시간 초과면 규칙 결과. 질의의 다른 표기도 같은 모델에 묻는다(`expand.py`).
 - `backend/app/library/workflows/news_briefing.py`: 브리핑 view. 사건(topic)마다 중요도 0~100(독립 보도 매체 수 + 최신성 + 제목의 검색어 비율) → 상위 사건의 기사 분석(`analysis.py`, 사건당 최대 6건) → 사건 분석(요약 · 근거 사실 · 영향 · 시사점, 전체 `trend` · `so_what`, `analysis: "rule" | "llm"`, `article_analysis`: 기사 분석 방법) →
   응답(`topics[]` 중요도 순, topic마다 `event_id` · `impact`(+ 호환용 `sentiment`) · `evidence_facts` · `key_facts` · `implication` · `stance_by_outlet` · `divergent_coverage` · `independent_outlet_count`(전재 · 통신사 기사를 한 번만 센 매체 수, 중요도도 이 수로) · `evidence`(본문 / 요약 / 제목만 기사 수) · 기사별 `url` · `content_level` · `stance` · `article_type` · `syndicated_from` · `timeline`,
   `verification`(독립 보도 매체 2곳 이상 = `confirmed` "확인됨 (독립 보도 n곳)", 1곳 = `single_source` "단독 보도", 확인된 · 버려진 사실 수 — 2026-12-07), `negative_alerts` = 중요도 50 이상인 부정 영향 topic, `outlet_tone`, `content_levels` 건수, `freshness` · `coverage`). `purpose="risk"`면 topic마다 `risk{category,label,level}`과 `check_points`. 분석 뒤 LLM 중요도(high +15 / low −10)와 `risk` HIGH(+15)로 점수를 조정한다.
-- `backend/app/library/tools/run_company_risk_news_analysis.py`: `make_run_company_risk_news_analysis(store)` → `@tool("run_company_risk_news_analysis")`, 인자 `query: str, company: str, topics: list[str] | None`. `gather(company, meaning=query, widen=False, 조회 기간)`의 기사(기업명이 본문이나 연결된 이름에 있는 것만; 다른 기업 기사는 의미가 가까워도 리스크에 들어오지 않음) 중 제목에 기업명이 있는 기사부터 검색 순서(요청 목적과의 의미 유사도 + 최신)로 40건을 `analysis.py`로 분석(기업 기준 risk · stance · 사실, 저장소의 같은 버전 분석 재사용)하고 `risk_articles()`로 workflow의 기사 모양(사건 = 사안 `issue`, 나머지는 규칙 라벨)으로 바꿔 넣는다. `outlet_tone`은 리스크 유무가 아니라 기사별 stance로 센다. 결과는 `risks[]` 계약(`source.id` = 기사 id: RSS `art_…`, 등록 기사는 파일의 id)과 `freshness` · `coverage`.
-- `backend/app/library/workflows/company_risk_news_analysis.py`: 순수 함수 `analyze_company_risk_news(query, company, topics, articles=...)`.
+- `backend/app/library/workflows/company_risk_news_analysis.py`: 기업 리스크 view(`run_news_briefing`의 `company_risk`). `company_risk(rows, query, company, topics, llm, store)`: 파이프라인이 그 기업으로 찾은 기사 중 제목에 기업명이 있는 기사부터 검색 순서(요청 목적과의 의미 유사도 + 최신)로 40건을 `analysis.py`로 분석(기업 기준 risk · stance · 사실, 저장소의 같은 버전 분석 재사용)하고 `risk_articles()`로 workflow의 기사 모양(사건 = 사안 `issue`, 나머지는 규칙 라벨)으로 바꿔 순수 함수 `analyze_company_risk_news(query, company, topics, articles=...)`에 넣는다. `outlet_tone`은 리스크 유무가 아니라 기사별 stance로 센다. 결과는 `risks[]` 계약(`source.id` = 기사 id: RSS `art_…`, 등록 기사는 파일의 id).
   `company`를 기사 `companies` alias와 대조해 대상 기업 기사만 남기고, `query`/`topics`에서 리스크 category 키워드(`labels.RISK_CATEGORY_KEYWORDS`)를 찾아 좁힌다. 키워드가 없으면 그 기업의 모든 리스크를 돌려준다.
   같은 사안의 후속 보도(`issue`가 같음: 파이프라인의 영속 사건 id)는 리스크 하나로 묶는다: 수준은 보도 중 가장 높은 것, 대표 보도(`headline` · `summary` · `source`)는 그 수준의 최신 보도, `key_facts`는 모든 보도의 사실(최대 6개).
   정렬은 HIGH → MEDIUM → LOW, 같은 수준이면 대표 보도 최신순. `"risk": null`인 기사는 리스크가 아닌 우호적 보도로 `positive_signals`에 따로 담는다.
   반환은 dict (`matched` = 리스크 수, `risks[]`에 `category, label, level, headline, summary, key_facts, source{id,date,name,url?}` + `report_count, outlet_count, first_reported, last_reported, trend`(단일 보도 / 확대 / 완화 / 지속; 분류된 기사는 매체마다 표현이 달라 완화로 보지 않는다), 규칙으로 분류한 기사가 3곳 이상 매체에 실리면 수준을 한 단계 올리고 `escalated_by_coverage`로 표시, `timeline[]`(오래된 순), `check_points[]`(리스크 종류별 확인 사항), `positive_signals[]`: 같은 이야기는 하나로 묶고 `outlet_count`가 큰 순, `outlet_tone[]`: 매체별 부정·긍정·중립 기사 수와 논조 — 우호/비우호/중립, 기사 2건 미만은 판단 보류).
   뉴스는 공개 자료라 호출 사용자(principal)에 따라 결과가 달라지지 않는다.
+- **관심 목록과 정기 브리핑 (2026-12-06, `library/workflows/news_watch.py`, Tool `manage_news_watchlist`).** 사용자(run의 principal, 모델 인자 아님)마다 지켜볼 기업 · 주제(최대 10개)를 두고(`news_watches`, `sql/005`),
+  기업은 엔티티로(`entities.py`: 그 이름이 따로 쓰인 기사만, 기업 데이터의 엔티티가 있으면 그것을 그대로 씀 — 사용자 · 모델의 별칭으로 모든 사용자의 기업 이름을 바꾸지 않음, 그 밖은 별칭을 더함, 추가할 때 조회 기간 전체를 태깅), 그 밖은 주제로 본다. 남은 한계: 엔티티는 system 전체가 함께 쓰므로, 일반 낱말(예: 반도체)을 기업으로 등록하면 모든 사용자의 질의에서 그 낱말이 엔티티가 되어 따로 선 낱말로만 맞는다("AI반도체"는 안 맞음). Tool 설명이 특정 기업만 company로 넣게 한다. `purpose="risk"`면 기업의 리스크 항목도, `cadence`는 `daily` | `weekly`.
+  브리핑 하나(`build`) = 대상마다 뉴스 브리핑 workflow(`run_news_briefing`, 기업은 `company`, 기간 1일 · 7일, 상위 3개 사건) → 출처 번호(같은 기사는 같은 번호, 매체 · 날짜 · 제목 · 링크만 — 기사 원문은 넣지 않음), 독립 보도 매체가 1곳인 사건(`verification` `single_source`)은 "단독 보도"로 표시 →
+  So-What: 지식 그래프(`KGStore.query`, 사용자가 볼 수 있는 회의 기록만 — 목록을 바꿀 때의 그룹 · 등급을 저장해 배경 작업에서도 같은 권한으로 읽음)의 유효한 결정 · 전제 · 보도된 관계 · 판정된 영향을
+  채팅 모델에 주고 "우리에게 어떤 의미인가"를 1~2문장으로, 근거 [번호]와 결정 ref를 문장 안에(주지 않은 번호 · ref는 버림). 모델이 없거나 답이 쓸 수 없으면 브리핑의 so_what과 "관련 회사 기록(영향 판정 아님)"으로 결정을 나열한다.
+  결과는 일반 텍스트와 구조(`news_briefings`: 대상별 주제 · 리스크 · so-what · 회사 기록, 출처 목록)로 저장한다. 배경 작업(`run_due`, 메일 발송이 기다리지 않도록 별도 스레드)이 매일 `NEWS_BRIEFING_HOUR`(7시 KST)부터 일간,
+  `NEWS_BRIEFING_WEEKDAY`(0 = 월요일)에 주간 브리핑을 사용자마다 한 번 만든다((사용자, 주기, 기간 끝) 고유). Tool의 `briefing`은 최근 브리핑을 돌려주고, 없거나 하루가 지났거나(또는 `refresh`) 만들 때의 권한(`content.access`: 업무 역할 · 열람 등급)이 지금 사용자와 다르면 지금 만든다(등급이 내려간 사용자에게 예전 등급의 결정을 보여 주지 않음). 요청할 때마다 목록의 저장된 권한도 지금 것으로 바꾼다.
+  A2A · 조회 전용 위임으로 온 요청은 목록을 읽기만 한다. 브리핑은 채팅에서 읽는다 — 메일 · 메신저 발송과 브리핑 사이의 경보는 아직 없다(12장 32번).
 - **경영자문 (2026-11-22 재설계, `library/workflows/advisory/`).** 정보 수집 · 판단은 Advisory LLM이, 사실 확인 · 계산은 Tool이, 일관성 확인은 검증기가 맡는다.
   예전 규칙 기반 workflow(`mna_review` · `mna_scenario` · `mna_executive_summary`, 임계값으로 권고를 확정)는 지웠다.
   - `run_mna_review(query, company, price_trillion_krw?, scenarios?, criteria?)` → `analysis.analyze`: 기업 데이터(system의 `data/companies.json`, **합성 데이터** — `data_room.source`)에서
@@ -305,7 +318,7 @@ Advisory Agent  → query_enterprise_kg · run_mna_review · record_advisory_opi
     `scenarios`(최대 4)는 같은 모델에 재무 동인을 바꿔 다시 계산한다: 최대 고객 매출 손실률(연도별 비중 전망 × 손실률, 매출 변화 × 공헌이익률로 이익 · FCF 반영), 매출 · 이익률 변화, WACC, 영구성장률, 특허 손실(주주가치 차감), 가격.
     새 사건 · What-if를 동인으로 옮기는 것은 모델의 일이다 (사건 유형별 코드 없음). `criteria`(회의에서 확인한 가격 상한 · 최소 Time-to-Market)는 대조만 한다(`checks[].met`).
     `persona_lenses`는 같은 근거에서 관점별로 먼저 볼 수치 id다. 모르는 인자 이름은 오류로 돌려준다(흔한 다른 이름은 받아 준다).
-  - **근거 장부** (`runtime/evidence.py`): Specialist 실행마다 하나. 기록을 읽는 Tool(회의 조회 · 할 일 · 뉴스 두 Tool · KG · `run_mna_review`)이 읽은 것을 그 id로 넣고(`library/tools/evidence_items.py`),
+  - **근거 장부** (`runtime/evidence.py`): Specialist 실행마다 하나. 기록을 읽는 Tool(회의 조회 · 할 일 · 뉴스 Tool(`company_risk`의 기사 포함) · KG · `run_mna_review`)이 읽은 것을 그 id로 넣고(`library/tools/evidence_items.py`),
     다른 Agent에게 위임한 실행의 장부는 끝날 때 호출자 장부에 합쳐진다. message state가 아니다 (어느 Agent의 history에도 들어가지 않는다).
   - `record_advisory_opinion` → `opinion.check` → `store.save`: 모델의 판단 핵심(권고 · 평가 가격 · 한 줄 결론 · 종합 · 근거 · 조건 · 이전 판단 대비 변경)을 기록하고,
     이어서 `add_advisory_details`(→ `opinion.check_details` → `store.add_details`)가 같은 실행에서 기록한 판단에 CEO/CFO/CTO 관점 · 위험 · 불확실성 · 보고서 장별 문단을 더한다.
@@ -407,7 +420,7 @@ Registry의 대상은 **Agent가 직접 사용할 수 있는 Capability**뿐이�
 ```text
 runtime/capabilities.py   Skill(name, description, instructions) · Capability(impl, allowed_agents) · Registry(capabilities) — 조회·검증 메커니즘 (system 중립)
 library/
-  skills/                 Skill 본문 (specialist_delegation.py, meeting_context_analysis.py, external_risk_analysis.py, mna_feasibility_review.py)
+  skills/                 Skill 본문 (specialist_delegation.py, meeting_context_analysis.py, news_briefing.py, mna_feasibility_review.py)
   tools/                  Tool factory: make_run_meeting_context_retrieval(path) 등 — 이름 · 설명 · schema의 source of truth, 데이터는 path로 바인딩
   workflows/              Tool 내부 구현 workflow (순수 함수, LangChain 의존 없음, store 경로를 path로 받음). Agent-visible 아님
 systems/k_electronics/
@@ -433,10 +446,9 @@ systems/k_electronics/
 | `correct_transcript` | tool | `meeting` (Group) | `make_transcript_correction(MEETING_STORE, data/transcript_glossary.json, agent="meeting").tool` → `library/workflows/transcript_correction.correct_lines` |
 | `decision_review` | skill | `meeting` (Group) | `library/skills/decision_review.py` |
 | `run_decision_review` | tool | `meeting` (Group) | `make_decision_watch(MEETING_STORE, data/news.json).tool` → `library/workflows/decision_watch.review_decisions` (같은 객체의 `scan()`이 배경 작업의 기사 대조) |
-| `external_risk_analysis` | skill | `news` | `library/skills/external_risk_analysis.py` |
 | `news_briefing` | skill | `news` | `library/skills/news_briefing.py` |
-| `run_news_briefing` | tool | `news` | `systems/k_electronics/tools/run_news_briefing.py` = `make_run_news_briefing(NEWS_STORE)` → `library/workflows/news_briefing.run_news_briefing` |
-| `run_company_risk_news_analysis` | tool | `news` | `systems/k_electronics/tools/run_company_risk_news_analysis.py` = `make_run_company_risk_news_analysis(NEWS_STORE)` → `library/workflows/company_risk_news_analysis.analyze_company_risk_news` |
+| `run_news_briefing` | tool | `news` | `systems/k_electronics/tools/run_news_briefing.py` = `make_run_news_briefing(NEWS_STORE)` → `library/workflows/news_briefing.run_news_briefing` (기업 리스크는 `company_risk_news_analysis.company_risk`) |
+| `manage_news_watchlist` | tool | `news` | `systems/k_electronics/tools/manage_news_watchlist.py` = `make_news_watch(NEWS_STORE, KG_STORE).tool` → `library/workflows/news_watch.manage` (같은 객체의 `run_due`가 배경 작업의 브리핑) |
 | `mna_feasibility_review` | skill | `advisory` | `library/skills/mna_feasibility_review.py` |
 | `run_mna_review` | tool | `advisory` | `systems/k_electronics/tools/run_mna_review.py` = `make_run_mna_review(data/companies.json)` → `library/workflows/advisory/analysis.analyze` |
 | `enterprise_knowledge` | skill | `advisory` | `library/skills/enterprise_knowledge.py` |
@@ -452,7 +464,7 @@ Group system의 Registry(`systems/group/registry.py`)는 같은 메커니즘으�
 설계 규칙:
 
 - **Tool은 LangChain `BaseTool` 그 자체**다. 이름 · description · argument schema는 `@tool` 정의가 source of truth이고 Registry는 이를 중복 정의하지 않는다.
-- **Skill은 `Skill` dataclass**(이름, 설명, 지침 텍스트)다. Agent 고유의 정체성 / 출력 형식 규칙은 Agent 파일의 `IDENTITY`에 남고, "이 업무를 어떻게 수행하는가"만 Skill이다.
+- **Skill은 `Skill` dataclass**(이름, 설명, 지침 텍스트)다. Agent 고유의 정체성 / 출력 형식 규칙은 Agent의 SOUL 파일(`souls/<모듈 이름>.md`, Agent 파일의 `IDENTITY`)에 남고, "이 업무를 어떻게 수행하는가"만 Skill이다.
 - **권한(`allowed_agents`)은 system의 `registry.py`에만** 있다. Skill / Tool 모듈은 자기가 누구에게 허용되는지 모른다.
 - **라이브러리는 system을 모른다.** Skill 본문과 Tool factory는 `library/`에 있고, system이 factory에 자기 데이터 경로를 넘겨 Tool instance를 만든 뒤 자기 Registry에 등록한다 (`tests/test_boundaries.py`).
 - Agent 파일은 `skills_for(AGENT_ID)` / `tools_for(AGENT_ID)`만 호출한다 (`k_super.py`, `meeting.py`, `news.py`, `advisory.py`의 `SYSTEM_PROMPT`, `TOOLS`).
@@ -683,7 +695,7 @@ Group의 A2A Tool은 자기 run의 principal과 토큰을 K의 `/api/a2a/run`에
 | 1 | 회장 → Group Super. 인수 검토 요청 | **REAL** | Group UI(`/group`) → `POST /group-api/agents/group-super/run` (Group backend :8001). Group Super `agent_start` |
 | 2 | Group Super → K Super. A2A 인수안 검토 요청 | **REAL** | Group Super의 Tool `request_k_electronics_review` → K `POST /api/a2a/run` (HTTP). 요청문은 Group Super가 쓴다. `a2a_start` → A2A 세션 |
 | 3 | K Super → Meeting Agent → `run_meeting_context_retrieval` | **REAL** | K backend :8000. K 이벤트는 Group 스트림에 relay되어 A2A 세션 안에 위임 세션으로 보인다 |
-| 4 | K Super → News Agent → `run_company_risk_news_analysis` | **REAL** | 같은 K Super 실행 안에서 Meeting 결과 수신 후 순차 위임 |
+| 4 | K Super → News Agent → `run_news_briefing`(`company`, `purpose="risk"`) | **REAL** | 같은 K Super 실행 안에서 Meeting 결과 수신 후 순차 위임 |
 | 5 | K Super → Advisory Agent → (KG · 미팅 · 뉴스 조회) → `run_mna_review` → `record_advisory_opinion` | **REAL** | Advisory가 필요한 근거를 직접 조사(조회 전용 위임은 Step 3·4로 표시) · 계산 · 판단 · 기록, 보고서 참조 |
 | 6 | K Super가 전문 Agent 결과 종합 → K전자 차원의 최종 검토 결과 | **REAL** | 같은 K Super 실행의 마지막 `model` 턴. Tool 호출 없이 응답 → `agent_end(k_super)` |
 | 7 | K Super → Group Super. A2A 응답 | **REAL** | K의 최종 응답 텍스트만 Group Tool이 반환 → `a2a_end` → A2A 세션 닫힘(result = 실제 응답) |
@@ -725,7 +737,7 @@ delegate_to_news_agent(task)
     ↓
 News Agent
     ↓ LLM 판단 (tool calling)
-run_company_risk_news_analysis(query, company, topics)
+run_news_briefing(query, purpose="risk", company, topics)
     ↓
 news.json
     ↓
@@ -775,15 +787,18 @@ LLM: `backend/app/runtime/llm.py` — 기본은 `ChatOllama`, Ollama Cloud(`http
 | --- | --- | --- |
 | `backend/tests/test_workflow.py` | 아니오 (테스트 DB) | 회의 조회 workflow — 회의 저장소 seed 위에서 기존 검색 결과 그대로, 등급 필터(대외비 회의는 사내 사용자에게 읽히지 않음), id · 기간 조회 |
 | `backend/tests/test_meeting_records.py` | 아니오 (테스트 DB) | 회의록 초안 → 확정(담당 · 기한 없으면 확정 안 됨) → 정정(사유 필수, snapshot, Action Item 유지), 쓰기 권한(등급 · A2A), 진행 조회(지연 순 · 건수 · 담당 · 기간 · 키워드), 갱신 이력과 후보, 일정 예약 · 이월 · 취소, viewer가 run의 principal에서 오는지, system별 저장소 분리, 저장소 없음 → 오류 결과 |
-| `backend/tests/test_news_workflow.py` | 아니오 (테스트 DB) | 뉴스 리스크 view를 초기 데이터가 등록된 system 저장소로 (기업 이름 · 연결된 영문 이름, category 필터, 정렬, 후속 보도 묶기 · 추세, 확인 사항, 우호적 보도, 등록 기사의 id · 날짜 · 매체 유지, 저장소 없음 → 오류), NeuroEdge · Group 결과가 `tests/news_risk_golden.json`과 같은지(회귀 방지) |
+| `backend/tests/test_news_workflow.py` | 아니오 (테스트 DB) | 뉴스 리스크 view(`run_news_briefing`의 `company_risk`)를 초기 데이터가 등록된 system 저장소로 (기업 이름 · 연결된 영문 이름, category 필터, 정렬, 후속 보도 묶기 · 추세, 확인 사항, 우호적 보도, 등록 기사의 id · 날짜 · 매체 유지, 저장소 없음 → 오류), NeuroEdge · Group 결과가 `tests/news_risk_golden.json`과 같은지(회귀 방지) |
 | `backend/tests/test_news_briefing.py` | 아니오 | 브리핑 view (단계 순서, 다른 매체의 같은 이야기 = 한 topic, 기사 · 사건 LLM 분석과 실패 시 규칙(stance는 추측하지 않음), 근거 기사 id 검증, 근거 구절이 원문에 없는 사실은 버림 · 잘못 인용한 기사 id 바로잡음 · 숫자가 바뀐 구절은 불일치, 매체 1곳 = 단독 보도 · 독립 매체 2곳 = 확인됨 · 통신사 기사 전재 두 곳 = 단독 보도, 같은 사건을 매체마다 다르게 보도하면 기사별 stance · 매체별 논조가 갈림(topic 값 복사 회귀 방지), risk와 stance 독립, risk purpose, 시나리오 기사가 같은 파이프라인 · 등록된 분석으로 브리핑됨, `days` 기본값 = 조회 기간 · 상한) |
 | `backend/tests/test_news_pipeline.py` | 아니오 (가짜 웹, 저장소 테스트는 테스트 DB) | 피드 파싱(RSS · Atom · sitemap · EUC-KR · 깨진 XML), URL identity, 본문 추출 · 정제 · fallback · `usage_notice`, robots · 차단 · 봇 확인 페이지 · 연결 오류, schema 버전 적용, 발견 · 본문 예산 · TTL · 중복 저장 방지 · 실패 기록 · 본문 검색 |
 | `backend/tests/test_news_live.py` | 아니오 (가짜 웹 + 테스트 DB) | 요청 한 번으로 전체 파이프라인, 두 번째 요청은 저장소 재사용(요청 0건) · 사건 id 유지, 다른 매체 후속 보도가 기존 사건에 합류, live 브리핑의 출처 · freshness · coverage, 두 Tool의 live 계약(`risks[].source.id`), live 리스크 view가 기사별 risk · stance를 씀, 기사 분석 저장 · 재사용(두 번째 요청은 사건 분석만), 통신사 기사 독립 보도 1회 집계, DB 중단 시 오류 결과, 초기 데이터 반복 등록 시 중복 없음 · id · 날짜 · 사건 유지 · KG 조회, 등록 기사와 RSS 기사가 한 저장소에서 함께 검색 · 분석(모델에는 분석이 없는 새 기사만), 하이브리드 검색(가짜 임베더: 키워드가 놓친 기사를 의미로 찾음 · 벡터 저장과 재사용 · 양쪽에서 찾은 기사 우선 · 모델 장애 시 키워드 fallback · 의미 검색이 다른 기업 기사를 리스크에 넣지 않음), 실제 `embeddinggemma`로 개념형 질의(로컬 Ollama 없으면 skip) |
+| `backend/tests/test_news_entities.py` | 아니오 (테스트 DB) | 엔티티 id = KG id, 이름 규칙(조사 · 긴 이름 · 띄어쓰기 · 제외 이름 · 동명의 확인 낱말), 태깅(새 기사만 · 이름이 바뀌면 전체 · 엔티티 검색은 태깅된 기사만 · 먼저 시작한 수집이 저장한 기사도 · 같은 시각 기사가 배치 경계에 걸려도), 여러 낱말 기업 이름 · 엔티티가 없는 기사는 다른 낱말이 맞아도 제외, 낱말 묶음 대부분 맞춤 · 맞힌 순, 리스크 낱말 · 모델 표기 확장(질의별 저장 · 실패 시 하루 뒤), N2 질의("K바이오 핵심인력 이탈"), 주기 수집의 여러 schema · 태깅 |
+| `backend/tests/test_news_watch.py` | 아니오 (테스트 DB) | 관심 목록(사용자별, 기업 = 엔티티, 로그인 · 쓰기 권한), 브리핑의 출처 번호(같은 기사 같은 번호) · 단독 보도 표시 · 리스크 · 새 소식 없음 · 일반 텍스트, So-What(회사 기록의 유효한 결정만 · 모델 답에서 주지 않은 번호 · ref 버림 · 규칙 fallback), `briefing` 재사용과 하루 지나면 새로 · 등급이 바뀌면 새로, 사용자 별칭이 기업 데이터 엔티티를 바꾸지 않음, 배경 작업(시각 전 없음 · 사용자마다 한 번 · 주간 요일), 실제 브리핑 workflow로 K 등록 기사(11/17 공급계약 중단) 브리핑 |
 | `backend/tests/test_advisory_judgement.py` | 아니오 | 경영자문 계산(DCF가 데이터의 현금흐름에서 계산 · 데이터를 바꾸면 값이 바뀜, 고객 손실 시나리오가 매출 · FCF · 가치 · 발주 비율로 이어짐, 가격 · 할인율 · 특허 손실, 권고 없음), 판단 검증(모르는 id · 근거 없는 수치 · 미충족 회의 기준 · 관점별 수치 · 조건 · 평가 가격 · 재평가), 근거 장부 합치기, 조회 전용 위임(A2A run에서도 쓰기 없음), 순환 위임 거부, 위임 Tool은 tool 이벤트 대신 위임 이벤트 |
 | `backend/tests/test_advisory_reviews.py` | 아니오 (테스트 DB) | scripted model로 경영자문이 미팅 Agent에 직접 조회 → 계산 → 근거 없는 수치 거부 후 고쳐 기록 → 저장(등급 3 · 회의 코드) → 낮은 등급은 못 봄, 재평가가 이전 판단을 조회 · 인용, 조회 위임 중 리마인더 거부, 보고서 참조가 K → Group A2A로(코드로 수집, a2a_end · 답변 첨부 줄) · Group `/api/reports`가 K에서 PDF를 가져옴, K `/api/a2a/reports`의 등급 확인 |
 | `backend/tests/test_advisory_report.py` | 아니오 (나눔 글꼴 없으면 렌더 테스트 skip) | 투자심의 보고서 PDF (최초 · 재평가 + 이전 판단 · 데이터가 적은 기업 · 근거 없는 판단에서도 생성, 파일명, 주 분석 선택) |
 | `backend/tests/test_advisory.py` | 아니오 | K · Group 경영자문 Agent를 scripted model로: lifecycle 이벤트가 답변 생성 전에 스트림에 도착, Tool 후 실패 시 이미 보낸 이벤트 보존, Tool `error` → 모델의 자체 정정, 가격 · 시나리오가 같은 모델로 계산(권고 없음, 분석 id 구분), K Super → 경영자문 위임(A2A 수신 경로) |
 | `backend/tests/test_capabilities.py` | 아니오 | Registry 내용(kind, allowed_agents), Tool 정의가 source of truth, Agent가 Registry subset을 쓰는지, Skill이 system prompt에 들어가는지 |
+| `backend/tests/test_souls.py` | 아니오 | 모든 Agent의 `IDENTITY`가 `load_soul(__file__)` 호출 하나로만 정해지고(AST 검사) `SYSTEM_PROMPT`가 SOUL 파일 + Registry Skill로 조립되는지, Agent 없는 SOUL 파일이 없는지, BOM · CRLF 파일도 같은 prompt가 되는지, 없거나 빈 · UTF-8이 아닌 파일이면 시작 시 실패하는지 |
 | `backend/tests/test_k_super.py` | 아니오 | `route_on_tool_calls`(tool call → tools, 일반 응답 → END), `tools → model` 고정 엣지, scripted model(`agent_core.get_chat_model` patch) + stub 위임 Tool로 만든 그래프(`k_super.build_k_super` patch)로 `run_k_super`: 일부 전문 Agent만 쓰고 답해도 정상 종료 · 위임 없는 응답과 빈 응답은 `AgentError` |
 | `backend/tests/test_events.py` | 아니오 | emit / collect / stream / error 귀속(root_agent) / run 식별자 stamp(relay된 stamp 유지) / HUB publish·subscribe·keep-alive / SSE 형식 / `.env` 경로 |
 | `backend/tests/test_k_app.py` | 아니오 | K app 표면을 scripted model로 end-to-end: `/api/a2a/run`이 K Super → Meeting → Tool 체인을 돌리고 trace_id · caller · origin을 stamp, 위임 없는 답은 `error`, `/api/agents/k-super/run`은 위임 없이 답해도 정상 |
@@ -933,7 +948,7 @@ Step 7·8을 real로 바꾸는 대신, 시스템을 **같은 플랫폼 기반 �
    `tests/test_agents.py`가 NeuroEdge 요청(세 Agent 모두)과 회의 결정사항만 묻는 요청(Meeting만)으로 확인한다. 모델이 필요한 Agent를 빠뜨리거나 불필요한 Agent를 부르는 것을 막는 코드는 없다 (의도적).
    병렬 위임과 frontend session stack(중첩 전제)의 형제 세션 처리는 여전히 열려 있다. Group Super도 같은 core · 같은 정책이며, 자기 Specialist 위임과 K전자 A2A 중 무엇을 쓸지는 Tool 설명에 따른 모델 판단이다 (NeuroEdge 요청에서 K A2A를 고르고, K 응답 뒤 그룹 미팅 기록을 추가로 참조한 실행도 있었다).
 3. **위임 Tool ↔ 대상 Agent의 순환 의존 (Step 5에서 내린 결정과 남은 부분).** `delegate_to_*` Tool은 대상 Agent의 `run_*`를 호출 시점에 import해서 순환을 끊는다 ([4장](#4-capability-registry)).
-   Step 5에서 **공통 specialist core**, Phase 1에서 **공통 super core**를 도입했다 (`agent_core.SuperAgent` / `build_super_graph` / `run_super`, [3.1](#31-super-agent)). Agent 파일은 정체성과 Registry 조회만 갖는다.
+   Step 5에서 **공통 specialist core**, Phase 1에서 **공통 super core**를 도입했다 (`agent_core.SuperAgent` / `build_super_graph` / `run_super`, [3.1](#31-super-agent)). Agent 파일은 정체성(SOUL 파일을 읽는 한 줄)과 Registry 조회만 갖는다.
    Phase 5b에서 위임 Tool이 6개(K 3 + Group 3)가 되면서 `library/tools/delegation.make_delegate_tool(name, description, from_agent, to_agent, run)` factory를 두었다. 각 system의 `delegate_to_*.py`는 Agent-visible 설명(`DESCRIPTION`)과 `FROM_AGENT` / `TO_AGENT`, runner 조회만 갖는다.
    `tests/test_agents.py`의 `_NoToolGraph`처럼 `build_*_agent`를 monkeypatch하는 테스트가 있으므로 `run_*_agent`는 그래프를 모듈 전역 이름으로 조회한다.
 4. **Workflow 결과의 frontend 렌더링.** Tool별 `switch`를 계속 늘릴지, backend가 표시 힌트를 함께 보낼지, 범용 렌더로 갈지.
@@ -969,7 +984,8 @@ Step 7·8을 real로 바꾸는 대신, 시스템을 **같은 플랫폼 기반 �
     계열사에 배정된 업무는 A2A 업무 요청으로 전달하는 것이 맞는 경로다 (11장 18번).
 21. **주제 추론의 한계.** 주제는 회의명 단어로 정하므로 회의명이 매번 다른 정기 회의("10/13 회의")는 회의마다 다른 주제가 되고, 회의명이 겹치면 다른 사업이 한 주제로 묶일 수 있다.
     Agent가 `save_meeting_minutes(subject=)`로 이름을 주면 그것을 쓴다. 주제를 사람이 고치는 화면은 아직 없다.
-22. **뉴스 Tool 두 개의 관계.** 기본 파이프라인 `run_news_briefing`(어떤 주제든)과 `run_company_risk_news_analysis`(기업 리스크)가 함께 있다. 내부 파이프라인(`library/workflows/news/`)은 이미 하나이고, 남은 것은 외부 Tool 계약을 합칠지다. 선택지: (a) 그대로 두고 News Agent가 요청에 따라 고름, (b) `run_news_briefing(purpose="risk")`로 합치고 frontend 렌더와 gateway 감사(`risks[].source.id`)를 새 결과 모양에 맞춤, (c) 리스크 Tool을 내부 함수로만 남김. 추천은 (b)이지만 frontend · gateway가 함께 바뀌므로 팀 결정이 필요하다.
+22. **뉴스 Tool 하나로 (2026-12-06 결정 · 구현됨).** 기업 리스크 Tool(`run_company_risk_news_analysis`)을 없애고 `run_news_briefing(company=, purpose="risk", topics=)`로 합쳤다(선택지 (b)). 리스크 view는 결과의 `company_risk`(이전 `risks[]` 계약 그대로)이고, frontend는 브리핑 렌더 안에서 그것을 그리며 근거 장부도 그 기사들을 넣는다. Skill도 `news_briefing` 하나(기업 리스크 보고 형식 포함)다.
+    계기: 측정(2026-11-25)에서 "K바이오 핵심인력 이탈 뉴스와 영향"을 News Agent가 브리핑 Tool로 보내 기사가 없다고 답했다(N2, 3/3 실패) — Tool 고르기와 질의어 모두 맞아야 하는 검색이 겹친 실패. 지금은 Tool이 하나이고 검색이 낱말 묶음 대부분이면 된다(`expand.py`, `test_news_entities.py`).
 
 23. **뉴스 수집 범위 (RSS만).** 실제 뉴스는 언론사 29곳의 RSS · 뉴스 sitemap에서만 모은다(검색 API 없음, 팀 결정). 피드는 최근 항목(수 시간~며칠)만 주므로 좁은 주제나 과거 기사는 저장소에 쌓인 만큼만 찾는다. 결과의 `coverage`(`low` · `search`)가 이를 밝힌다.
     주기 수집 CLI를 계속 돌리면 저장소가 쌓여 나아진다. 검색 API(네이버 등)를 더할지는 약관(API 결과의 저장 금지 조항)과 함께 다시 정해야 한다. 두 system이 같은 피드를 각자 수집 · 저장한다(system별 schema의 대가). 공용 뉴스 서비스로 옮길 때는 URL 기반 기사 id가 그대로 이어진다.
@@ -984,6 +1000,8 @@ Step 7·8을 real로 바꾸는 대신, 시스템을 **같은 플랫폼 기반 �
 28. **뉴스 의미 검색 (2026-11-16 결정 · 구현됨).** 키워드 검색에 임베딩 검색(로컬 Ollama `embeddinggemma`, pgvector)을 RRF로 합친다. 일반어를 지우고 다시 찾던 방식(`relaxed_terms`)은 없앴다.
     남은 점: (a) 유사도 기준(0.35 · 1위와 0.08)은 저장된 한국어 기사 약 3천 건과 질의 12개로 맞춘 값이라, 관련 기사가 없는 질의("AI 기본법")에는 관련성 낮은 기사가 섞이고 기업명 질의("뉴로엣지 리스크")는 일부 기사를 놓칠 수 있다(키워드가 보완). 평가 세트를 늘려 다시 맞출 수 있다.
     (b) 의미 검색은 비슷한 주제의 다른 기업 기사를 가져온다("삼성전자 HBM" → SK하이닉스 HBM). 브리핑에서는 관련 기사로 쓰고, 기업 리스크에서는 순서에만 쓴다. (c) 임베딩 모델은 서버마다 로컬 Ollama가 필요하다(Ollama Cloud는 임베딩 미제공). 없으면 키워드 검색으로 동작한다.
+    배포(navitech compose, 2026-12-06)는 `ollama` 서비스의 양자화 모델 `embeddinggemma:300m-qat-q8_0`을 쓴다(한국어 질의 4쌍에서 원본과 코사인 차이 0.03 이내, CPU에서 1.4배 빠름 — 기준값은 같은 것을 씀).
+    Ollama는 임베딩 요청을 하나씩 처리해 질의가 진행 중인 묶음 뒤에서 기다리므로, 저장 기사 임베딩은 8건씩 보내고(`pipeline.BATCH_EMBED`) 질의 임베딩 제한은 8초다.
     (d) 벡터는 전체 비교(정확 검색)다. 기사가 10만 건을 넘으면 모델별 HNSW 인덱스를 더한다. (e) 저장 기사가 많을 때 요청 한 번은 최신 64건까지만 임베딩하므로 주기 수집이나 `--embed-only`가 나머지를 채워야 의미 검색 범위가 넓어진다.
 29. **Enterprise KG의 남은 점 (2026-11-21).** (a) 해석은 규칙 v2다: 이름이 다르게 쓰인 같은 기업(약칭 · 오타)은 한 출처가 함께 적지 않으면 합쳐지지 않고,
     다른 뉴스 사건으로 나뉜 같은 사실은 합치지 않는다(보수적, 종료 · 검토 · 연장만 전하는 사건은 예외로 가장 최근의 앞선 사실에 붙는다 — 같은 당사자의 계약이
@@ -994,8 +1012,8 @@ Step 7·8을 real로 바꾸는 대신, 시스템을 **같은 플랫폼 기반 �
     권한과 관계없이 보인다; 회의에서만 나온 기업이라도 그 회의를 볼 수 없는 사용자에게는 결정 · 연관 · 판정이 나오지 않을 뿐 이름은 찾아진다.
 30. **대화 기억의 남은 점 (2026-11-21).** (a) gateway가 Open WebUI의 `chat_id`를 backend에 보내지 않아(navitech `agents/remote.py`의 body는 request · principal · 토큰뿐)
     기억은 대화 단위가 아니라 사용자 단위이고, 같은 대화의 최근 턴 제외는 `[이전 대화]` 글자 일치로 한다 — gateway가 `chat_id`를 보내면 대화 단위 제외 · 표시가 가능하다(navitech 수정 필요).
-    (b) Open WebUI에서 대화를 지워도 기억은 남는다(삭제 동기화 · 보존 기간 없음, 이번 범위의 결정). (c) 배포 서버에는 임베딩 모델이 없다: Ollama 임베딩 모델(예: embeddinggemma)을
-    서버에 띄우고 `MEMORY_EMBED_PROVIDER=ollama`, `MEMORY_EMBED_URL`로 바꾼 뒤 `memory.reembed`를 한 번 돌린다 (그 전까지는 OpenAI 키가 있으면 OpenAI, 없으면 낱말 검색).
+    (b) Open WebUI에서 대화를 지워도 기억은 남는다(삭제 동기화 · 보존 기간 없음, 이번 범위의 결정). (c) 배포 서버의 Ollama(2026-12-06부터 뉴스 의미 검색용 `ollama` 서비스)를 기억에도 쓰려면
+    `MEMORY_EMBED_PROVIDER=ollama`, `MEMORY_EMBED_URL=http://ollama:11434`로 바꾼 뒤 `memory.reembed`를 한 번 돌린다 (그 전까지는 OpenAI 키가 있으면 OpenAI, 없으면 낱말 검색).
     (d) 의미 검색 기준(코사인 0.3)은 OpenAI 모델로 잰 값이라 모델을 바꾸면 다시 맞춰야 한다. (e) 기억은 기록 당시의 권한을 따로 두지 않는다: 같은 사용자의 대화만 찾으므로
     사용자의 등급이 나중에 내려가도 예전 답변의 내용은 그 사용자에게 다시 보일 수 있다.
     (f) navitech 연동 확인(2026-11-21, 로컬 docker compose + Open WebUI): navitech `docker-compose.yml`은 Agent backend에 `MEMORY_*` · `KG_*` 환경 변수를 넘기지 않아
@@ -1015,7 +1033,10 @@ Step 7·8을 real로 바꾸는 대신, 시스템을 **같은 플랫폼 기반 �
         모델이 인자 이름을 흔히 다르게 쓰는 경우(시나리오 이름 · 중첩, 회의 기준 · 관점 필드 이름, 조건 문자열)는 받아 주고, 모르는 이름은 오류로 돌려준다.
     (e) Open WebUI에 보고서 카드 · 내려받기를 띄우려면 navitech gateway · loader.js 변경이 필요하다(`a2a_end.artifacts` → 카드, `POST /api/reports` 중계). Vite UI에는 보고서 열람 화면을 두지 않았다.
     (f) 보고서 PDF는 나눔고딕이 있어야 만든다(`REPORT_FONT_DIR`, agent-backend 이미지에는 `fonts-nanum`). 저장된 판단은 지우지 않는다(보존 기간 없음).
-
+32. **뉴스 브리핑의 전달과 경보 (미결정, 2026-12-06).** 관심 목록 브리핑은 저장되고 채팅(`manage_news_watchlist` `briefing`)에서 읽는다. 산학협력 제안서의 "정해진 시각의 브리핑 메일 · 메신저 발송"과
+    브리핑 사이의 경보(부정 보도 급증, HIGH 리스크, 결정 전제를 흔드는 기사)는 아직 없다. 정할 것: (a) 채널 — 회의 메일 발송함(`outbox`, 회의 schema · `kind` 제약)을 넓힐지, 뉴스 전용 발송을 둘지, 메신저(Telegram 등) 봇;
+    (b) 경보 기준(임계값) — 무엇을 셀지(대상별 부정 기사 수 · 독립 매체 수 · 리스크 수준 · 평소 대비 증가)와 하루 최대 횟수 · 중복 억제; (c) 받는 사람의 설정(조용한 시간, 채널 선택).
+    결정 감시(`decision_watch.py`)는 이미 결정 전제를 흔드는 기사를 메일로 알리는 경보이므로 같은 발송 경로를 쓰는 것이 자연스럽다. 브리핑은 기사 원문을 담지 않는다(제목 · 매체 · 날짜 · 링크와 시스템의 요약 · 분석만).
 
 ---
 

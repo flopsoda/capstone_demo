@@ -1,5 +1,6 @@
-"""The company risk view (run_company_risk_news_analysis) over each system's news store, seeded from
-its data/news.json: the stored events group the reports, the stored analyses label them (no model)."""
+"""The company risk view (run_news_briefing with a company and purpose="risk": its company_risk) over each
+system's news store, seeded from its data/news.json: the stored events group the reports, the stored analyses
+label them (no model)."""
 
 import json
 from pathlib import Path
@@ -7,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from app.library.workflows.company_risk_news_analysis import analyze_company_risk_news as risk_view, requested_categories
-from app.systems.group.tools.run_company_risk_news_analysis import run_company_risk_news_analysis as group_tool
-from app.systems.k_electronics.tools.run_company_risk_news_analysis import run_company_risk_news_analysis as k_tool
+from app.systems.group.tools.run_news_briefing import run_news_briefing as group_tool
+from app.systems.k_electronics.tools.run_news_briefing import run_news_briefing as k_tool
 
 
 @pytest.fixture
@@ -18,8 +19,16 @@ def stores(news_db, monkeypatch):
     monkeypatch.setattr(briefing_tool, "_llm", lambda: None)
 
 
+def company_risk(tool, query, company, topics=None):
+    """The risk view as the agent gets it: company_risk, with the request's freshness and coverage beside it."""
+    out = tool.invoke({"query": query, "company": company, "topics": topics or [], "purpose": "risk"})
+    if out.get("error"):
+        return out
+    return {**out["company_risk"], "freshness": out["freshness"], "coverage": out["coverage"]}
+
+
 def analyze_company_risk_news(query, company, topics=None, *, tool=k_tool):
-    return tool.invoke({"query": query, "company": company, "topics": topics or []})
+    return company_risk(tool, query, company, topics)
 
 
 def test_returns_three_neuroedge_risks_high_first(stores):
@@ -144,8 +153,8 @@ def test_live_articles_are_read_the_same_way():
 
 
 def test_without_a_news_database_the_tool_answers_with_an_error():
-    out = k_tool.invoke({"query": "리스크", "company": "뉴로엣지"})  # no database configured in this test
-    assert out["matched"] == 0 and out["risks"] == [] and "설정되지 않았습니다" in out["error"]
+    out = company_risk(k_tool, "리스크", "뉴로엣지")  # no database configured in this test
+    assert out["topics"] == [] and "company_risk" not in out and "설정되지 않았습니다" in out["error"]
 
 
 def test_the_registered_articles_keep_their_ids_dates_and_outlets(stores):

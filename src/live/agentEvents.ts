@@ -63,7 +63,7 @@ function meetingContextBlocks(result: unknown): MessageBlock[] {
   ]);
 }
 
-/** Shape returned by run_company_risk_news_analysis (backend/app/workflows). */
+/** A company's risk view: run_news_briefing's company_risk (backend company_risk_news_analysis.py). */
 interface CompanyRiskNewsResult {
   matched: number;
   error?: string;
@@ -132,6 +132,8 @@ interface NewsBriefingResult {
   topics: NewsTopic[];
   negative_alerts: string[];
   outlet_tone?: { outlet: string; tone: string }[];
+  company?: string;
+  company_risk?: CompanyRiskNewsResult;
   freshness?: { fetched_now: number; discovered_now: number; reused_from_store: number; feeds_polled_now: number };
   coverage?: { status: string; stored_matches: number };
   error?: string;
@@ -204,13 +206,47 @@ function newsBriefingBlocks(result: unknown): MessageBlock[] {
     const f = result.freshness;
     head.push({ kind: "label", text: `이번 요청에서 새로 발견 ${f.discovered_now}건 · 본문 수집 ${f.fetched_now}건 · 저장된 기사 재사용 ${f.reused_from_store}건` });
   }
-  if (result.topics.length === 0) return [...head, { kind: "text", text: "기간 안에 관련 기사를 찾지 못했습니다." }];
+  const risk: MessageBlock[] = result.company_risk
+    ? [{ kind: "label", text: `${result.company ?? ""} 리스크` }, ...companyRiskNewsBlocks(result.company_risk)]
+    : [];
+  if (result.topics.length === 0) return [...head, ...risk, { kind: "text", text: "기간 안에 관련 기사를 찾지 못했습니다." }];
   if (result.trend) head.push({ kind: "label", text: "한눈에 보기" }, { kind: "text", text: result.trend });
   const tail: MessageBlock[] = [];
   if (result.so_what) tail.push({ kind: "label", text: "시사점 (So-What)" }, { kind: "text", text: result.so_what });
   const tones = (result.outlet_tone ?? []).filter((o) => o.tone !== "판단 보류");
   if (tones.length) tail.push({ kind: "label", text: "매체별 논조" }, { kind: "kv", items: tones.map((o) => ({ k: o.outlet, v: o.tone })) });
-  return [...head, { kind: "label", text: "주요 이슈" }, ...result.topics.flatMap(newsTopicBlocks), ...tail];
+  return [...head, ...risk, { kind: "label", text: "주요 이슈" }, ...result.topics.flatMap(newsTopicBlocks), ...tail];
+}
+
+/** Shape returned by manage_news_watchlist (backend news_watch.py): the user's list, or a briefing as plain text. */
+interface NewsWatchResult {
+  error?: string;
+  note?: string;
+  watches?: { subject: string; kind: string; purpose: string; cadence: string }[];
+  schedule?: string;
+  briefing?: { text: string; made_at: string } | null;
+}
+
+const CADENCE_TEXT: Record<string, string> = { daily: "매일", weekly: "매주" };
+
+function newsWatchBlocks(result: unknown): MessageBlock[] {
+  if (!isObject(result)) return [{ kind: "text", text: JSON.stringify(result, null, 2) }];
+  const r = result as NewsWatchResult;
+  if (r.error) return [{ kind: "text", text: r.error }];
+  if (r.briefing) return [{ kind: "label", text: `브리핑 (${r.briefing.made_at} 작성)` }, { kind: "text", text: r.briefing.text }];
+  const blocks: MessageBlock[] = [];
+  if (r.note) blocks.push({ kind: "text", text: r.note });
+  if (r.watches) {
+    blocks.push({ kind: "label", text: `관심 목록 ${r.watches.length}개` });
+    if (r.watches.length) {
+      blocks.push({
+        kind: "list",
+        items: r.watches.map((w) => `${w.subject} (${w.kind === "company" ? "기업" : "주제"} · ${CADENCE_TEXT[w.cadence] ?? w.cadence}${w.purpose === "risk" ? " · 리스크" : ""})`),
+      });
+    }
+  }
+  if (r.schedule) blocks.push({ kind: "label", text: r.schedule });
+  return blocks;
 }
 
 /**
@@ -298,10 +334,10 @@ function resultBlocks(tool: string, result: unknown): MessageBlock[] {
   switch (tool) {
     case "run_meeting_context_retrieval":
       return meetingContextBlocks(result);
-    case "run_company_risk_news_analysis":
-      return companyRiskNewsBlocks(result);
     case "run_news_briefing":
       return newsBriefingBlocks(result);
+    case "manage_news_watchlist":
+      return newsWatchBlocks(result);
     case "run_mna_review":
       return mnaReviewBlocks(result);
     case "record_advisory_opinion":
